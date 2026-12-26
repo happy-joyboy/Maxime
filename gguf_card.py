@@ -157,58 +157,71 @@ def _map_arch(
     return "dense"
 
 
-def card_from_gguf(path: str | Path) -> ModelCard:
-    """Read GGUF v2/v3 metadata and tensor shapes into a ModelCard."""
-    p = Path(path)
-    file_size = os.path.getsize(p)
+def card_from_stream(
+    fh: BinaryIO,
+    stream_size: int,
+    name: str,
+    total_file_size: int | None = None,
+) -> ModelCard:
+    """Read GGUF v2/v3 metadata and tensor shapes from a seekable binary stream.
+
+    For multi-shard GGUFs, pass shard 1's stream as ``fh``, shard 1's byte size as
+    ``stream_size``, and the summed byte size across all shards as ``total_file_size``.
+    """
+    file_size = stream_size
     meta: dict[str, Any] = {}
     tensors: list[tuple[str, int]] = []
     total_params = 0
 
-    with p.open("rb") as fh:
-        magic = _read_exact(fh, 4)
-        if magic != _GGUF_MAGIC:
-            raise ValueError(f"{p} is not a GGUF file (magic={magic!r})")
-        version = _read_u32(fh)
-        if version not in (2, 3):
-            raise ValueError(f"Unsupported GGUF version {version} in {p} (expected 2 or 3)")
-        tensor_count = _read_u64(fh)
-        kv_count = _read_u64(fh)
+    magic = _read_exact(fh, 4)
+    if magic != _GGUF_MAGIC:
+        raise ValueError(f"{name} is not a GGUF file (magic={magic!r})")
+    version = _read_u32(fh)
+    if version not in (2, 3):
+        raise ValueError(f"Unsupported GGUF version {version} in {name} (expected 2 or 3)")
+    tensor_count = _read_u64(fh)
+    kv_count = _read_u64(fh)
 
-        for _ in range(kv_count):
-            key = _read_str(fh, file_size)
-            vtype = _read_u32(fh)
-            val = _read_value(fh, vtype, file_size)
-            if val is not None:
-                meta[key] = val
+    for _ in range(kv_count):
+        key = _read_str(fh, file_size)
+        vtype = _read_u32(fh)
+        val = _read_value(fh, vtype, file_size)
+        if val is not None:
+            meta[key] = val
 
-        for _ in range(tensor_count):
-            tname = _read_str(fh, file_size)
-            n_dims = _read_u32(fh)
-            if n_dims > _MAX_TENSOR_DIMS:
-                raise ValueError(f"Corrupt GGUF tensor n_dims ({n_dims} > {_MAX_TENSOR_DIMS})")
-            dims = struct.unpack(f"<{n_dims}Q", _read_exact(fh, n_dims * 8)) if n_dims else ()
-            total_params += math.prod(dims) if dims else 0
-            fh.seek(4, os.SEEK_CUR)  # ggml_type (u32)
-            offset = _read_u64(fh)
-            tensors.append((tname, offset))
+    for _ in range(tensor_count):
+        tname = _read_str(fh, file_size)
+        n_dims = _read_u32(fh)
+        if n_dims > _MAX_TENSOR_DIMS:
+            raise ValueError(f"Corrupt GGUF tensor n_dims ({n_dims} > {_MAX_TENSOR_DIMS})")
+        dims = struct.unpack(f"<{n_dims}Q", _read_exact(fh, n_dims * 8)) if n_dims else ()
+        total_params += math.prod(dims) if dims else 0
+        fh.seek(4, os.SEEK_CUR)  # ggml_type (u32)
+        offset = _read_u64(fh)
+        tensors.append((tname, offset))
 
-        alignment = _safe_int(meta.get("general.alignment", 32), 32)
-        if alignment <= 0 or alignment > 65536:
-            alignment = 32
-        pos = fh.tell()
-        data_base = ((pos + alignment - 1) // alignment) * alignment
+    alignment = _safe_int(meta.get("general.alignment", 32), 32)
+    if alignment <= 0 or alignment > 65536:
+        alignment = 32
+    pos = fh.tell()
+    data_base = ((pos + alignment - 1) // alignment) * alignment
 
     data_bytes = max(0, file_size - data_base)
     tensor_sizes = _compute_tensor_sizes(tensors, data_bytes)
     has_output = "output.weight" in tensor_sizes
     unstreamed_bytes = tensor_sizes.get("token_embd.weight", 0) if has_output else 0
-    unstreamed_bytes += sum(sz for name, sz in tensor_sizes.items() if "per_layer" in name.lower())
-    routed_expert_bytes = sum(sz for name, sz in tensor_sizes.items() if _is_routed_expert_tensor(name))
+    unstreamed_bytes += sum(sz for tname, sz in tensor_sizes.items() if "per_layer" in tname.lower())
+    routed_expert_bytes = sum(sz for tname, sz in tensor_sizes.items() if _is_routed_expert_tensor(tname))
+
+    effective_file_size = max(file_size, total_file_size or 0)
+    if effective_file_size > file_size and file_size > 0:
+        scale = effective_file_size / file_size
+        routed_expert_bytes = int(routed_expert_bytes * scale)
+        total_params = int(total_params * scale)
 
     raw_arch = str(meta.get("general.architecture", "dense"))
-    raw_name = str(meta.get("general.name", p.stem))
-    name = p.stem if (not raw_name or _is_hex_hash(raw_name)) else raw_name
+    raw_name = str(meta.get("general.name", name))
+    display_name = name if (not raw_name or _is_hex_hash(raw_name)) else raw_name
 
     def _get(suffix: str, default: Any = 0) -> Any:
         return meta.get(f"{raw_arch}.{suffix}", default)
@@ -276,9 +289,9 @@ def card_from_gguf(path: str | Path) -> ModelCard:
     arch = _map_arch(raw_arch, n_experts, swa_window, full_attn_interval, ssm_state, num_loops)
 
     return ModelCard(
-        name=name,
+        name=display_name,
         arch=arch,
-        file_size_bytes=file_size,
+        file_size_bytes=effective_file_size,
         total_params=total_params,
         n_layers=n_layers,
         n_heads_kv=n_heads_kv,
@@ -301,3 +314,11 @@ def card_from_gguf(path: str | Path) -> ModelCard:
         swa_head_dim_v=swa_head_dim_v,
         num_loops=num_loops,
     )
+
+
+def card_from_gguf(path: str | Path) -> ModelCard:
+    """Read GGUF v2/v3 metadata and tensor shapes from a local file into a ModelCard."""
+    p = Path(path)
+    file_size = os.path.getsize(p)
+    with p.open("rb") as fh:
+        return card_from_stream(fh, file_size, p.stem)

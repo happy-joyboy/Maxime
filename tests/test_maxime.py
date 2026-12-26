@@ -654,7 +654,7 @@ class TestMaximeUnits(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertIn("0.2.1", ver.stdout)
+        self.assertIn("0.3.0", ver.stdout)
 
     def test_tinkerman_fuzz_regressions(self) -> None:
         import math
@@ -771,6 +771,157 @@ class TestMaximeUnits(unittest.TestCase):
         self.assertEqual(bad_cli.returncode, 2)
         self.assertIn("Error:", bad_cli.stderr)
         self.assertNotIn("Traceback", bad_cli.stderr)
+
+    def test_v030_physics_upgrades(self) -> None:
+        rig = load_rig(EXAMPLES_DIR / "rtx4050_15arh7.json")
+
+        # 1) MLA + MoE combined KV uses latent dim instead of full n_heads_kv * head_dim_k.
+        mla_moe = ModelCard(
+            name="MLA-MoE",
+            arch="moe",
+            file_size_bytes=12 * GB,
+            total_params=20_000_000_000,
+            active_params=2_000_000_000,
+            n_layers=32,
+            n_heads_kv=8,
+            head_dim_k=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            max_ctx=131072,
+            n_experts=64,
+            n_experts_used=6,
+            routed_expert_bytes=10 * GB,
+        )
+        m_moe, _ = calc_arch_metrics(mla_moe, 16384, KV_BYTES["q8_0"], KV_BYTES["q4_0"])
+        m_mla, _ = calc_arch_metrics(ModelCard(**{**mla_moe.to_dict(), "arch": "mla"}), 16384, KV_BYTES["q8_0"], KV_BYTES["q4_0"])
+        self.assertEqual(m_moe.kv_bytes, m_mla.kv_bytes)
+
+        # 2) Recurrent state 2x RW traffic slows down hybrid_linear at d=0.
+        hyb_no_state = ModelCard(
+            name="Hybrid-NoState",
+            arch="hybrid_linear",
+            file_size_bytes=4 * GB,
+            total_params=7_000_000_000,
+            n_layers=32,
+            n_heads_kv=4,
+            head_dim_k=128,
+            full_attn_layers=8,
+            recurrent_state_bytes=0,
+            max_ctx=65536,
+        )
+        hyb_with_state = ModelCard(**{**hyb_no_state.to_dict(), "recurrent_state_bytes": 100 * 1024 * 1024})
+        r0 = evaluate_model(rig, hyb_no_state, ctx_target=8192, kv_quant="q8_0/q4_0")
+        r1 = evaluate_model(rig, hyb_with_state, ctx_target=8192, kv_quant="q8_0/q4_0")
+        self.assertLess(r1.est_tps_d0, r0.est_tps_d0)
+
+        # 3) Offloaded-MoE sync overhead adds per-layer penalty vs un-synced.
+        moe_off = ModelCard(
+            name="MoE-Offload",
+            arch="moe",
+            file_size_bytes=14 * GB,
+            total_params=35_000_000_000,
+            active_params=3_000_000_000,
+            n_layers=40,
+            n_heads_kv=4,
+            head_dim_k=128,
+            max_ctx=65536,
+            n_experts=64,
+            n_experts_used=6,
+            routed_expert_bytes=12 * GB,
+        )
+        rm = evaluate_model(rig, moe_off, ctx_target=16384, kv_quant="q8_0/q4_0")
+        self.assertEqual(rm.tier, "SAFE_HYBRID")
+        self.assertLess(rm.est_tps_d0, 55.0)
+
+    def test_v030_stream_and_hf_offline(self) -> None:
+        import io
+        from maxime import card_from_stream
+        from maxime.hf import HTTPRangeReader, card_from_hf_config, cards_from_hf, group_gguf_shards
+
+        # 1) card_from_stream + multi-shard size scaling
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "shard1.gguf"
+            _build_synthetic_gguf(
+                p,
+                arch="llama",
+                name="Sharded-Llama",
+                kvs={
+                    "llama.block_count": (4, 32),
+                    "llama.attention.head_count": (4, 32),
+                    "llama.attention.head_count_kv": (4, 8),
+                    "llama.embedding_length": (4, 4096),
+                    "llama.context_length": (4, 32768),
+                },
+                tensors=[("token_embd.weight", [32000, 4096])],
+                pad_bytes=1024,
+            )
+            raw = p.read_bytes()
+            sc = card_from_stream(io.BytesIO(raw), len(raw), "sharded", total_file_size=len(raw) * 4)
+            self.assertEqual(sc.file_size_bytes, len(raw) * 4)
+            self.assertEqual(sc.n_layers, 32)
+
+            # 2) HTTPRangeReader skips large gaps without fetching skipped chunks
+            fetched: list[tuple[int, int]] = []
+            blob = raw + (b"\x00" * (2 * 1024 * 1024))
+
+            def fake_fetch(s: int, e: int) -> bytes:
+                fetched.append((s, e))
+                return blob[s : e + 1]
+
+            reader = HTTPRangeReader("https://example.invalid/m.gguf", len(blob), chunk_size=4096, fetch_range=fake_fetch)
+            self.assertEqual(reader.read(4), b"GGUF")
+            reader.seek(1024 * 1024)  # jump 1 MiB without downloading
+            self.assertEqual(len(fetched), 1)
+            self.assertEqual(reader.tell(), 1024 * 1024)
+            reader.read(4)
+            self.assertEqual(len(fetched), 2)
+
+            # 3) Multi-shard grouping collapses 4 shards and ignores mmproj
+            entries = [
+                {"path": "Model-Q4_K_M-00001-of-00004.gguf", "size": len(raw), "oid": "abc123"},
+                {"path": "Model-Q4_K_M-00002-of-00004.gguf", "size": len(raw), "oid": "def456"},
+                {"path": "Model-Q4_K_M-00003-of-00004.gguf", "size": len(raw), "oid": "ghi789"},
+                {"path": "Model-Q4_K_M-00004-of-00004.gguf", "size": len(raw), "oid": "jkl012"},
+                {"path": "mmproj-model-f16.gguf", "size": 9999, "oid": "zzz"},
+            ]
+            grouped = group_gguf_shards(entries)
+            self.assertEqual(len(grouped), 1)
+            self.assertEqual(grouped[0]["shard_count"], 4)
+            self.assertEqual(grouped[0]["total_size"], len(raw) * 4)
+            self.assertEqual(grouped[0]["quant_label"], "Q4_K_M")
+
+            # 4) cards_from_hf caches parsed card by OID -> 0 fetches on second call
+            calls = [0]
+
+            def counting_fetch(_url: str, s: int, e: int) -> bytes:
+                calls[0] += 1
+                return raw[s : e + 1]
+
+            cache_dir = Path(tmp) / "cache"
+            c1 = cards_from_hf("org/repo", cache_dir=cache_dir, entries=entries, range_fetcher=counting_fetch)
+            self.assertEqual(len(c1), 1)
+            self.assertGreater(calls[0], 0)
+            prev = calls[0]
+            c2 = cards_from_hf("org/repo", cache_dir=cache_dir, entries=entries, range_fetcher=counting_fetch)
+            self.assertEqual(calls[0], prev)  # cache hit!
+            self.assertEqual(c2[0].file_size_bytes, len(raw) * 4)
+
+        # 5) config.json fallback for dense, MoE, and MLA
+        cfg_mla = {
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "hidden_size": 4096,
+            "max_position_embeddings": 131072,
+            "num_local_experts": 64,
+            "num_experts_per_tok": 6,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+        }
+        cc = card_from_hf_config("deepseek-ai/Demo", quant="Q4_K_M", config=cfg_mla, total_params_hint=16_000_000_000)
+        self.assertEqual(cc.arch, "moe")
+        self.assertEqual(cc.kv_lora_rank, 512)
+        self.assertGreater(cc.file_size_bytes, 0)
 
 
 if __name__ == "__main__":

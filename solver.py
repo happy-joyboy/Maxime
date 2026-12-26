@@ -20,6 +20,7 @@ class _Placement:
     raw_used_gib: list[float]
     total_weights_bytes: int
     kv_bytes_total: int
+    fixed_state_total: int
     scratch_bytes: int
     rem_kv_gib: float
     ram_spill_gib: float
@@ -75,6 +76,7 @@ def _place_on_devices(
     slots = max(1, concurrent_slots)
 
     total_weights_bytes = max(0, card.file_size_bytes) + (max(0, card.mmproj_bytes) if include_mmproj else 0)
+    fixed_state_total = metrics.fixed_state_bytes * slots
     kv_bytes_total = (metrics.kv_bytes + metrics.fixed_state_bytes) * slots
     scratch_bytes = estimate_scratch_bytes(card, ctx)
 
@@ -173,6 +175,7 @@ def _place_on_devices(
         raw_used_gib=raw_used,
         total_weights_bytes=total_weights_bytes,
         kv_bytes_total=kv_bytes_total,
+        fixed_state_total=fixed_state_total,
         scratch_bytes=scratch_bytes,
         rem_kv_gib=rem_kv_gib,
         ram_spill_gib=ram_spill_gib,
@@ -197,6 +200,7 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
     gpu_w_bytes = sum(p.raw_weights_gib) * GIB
     active_w_bytes = p.metrics.active_weight_bytes
     is_moe = (card.active_params is not None and card.active_params < card.total_params) or card.n_experts > 0
+    routed_gpu_frac = 1.0
 
     if card.routed_expert_bytes > 0 and card.n_experts > 0:
         loops = max(1, card.num_loops)
@@ -240,6 +244,10 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
     discrete_pcie_bw: list[float] = []
     has_discrete = any(not d.unified for d in rig.devices)
 
+    # Recurrent/SSM/RWKV layers read AND write fixed state every decode token.
+    state_rw_bytes = 2.0 * max(0, p.fixed_state_total)
+    first_active_assigned = False
+
     for dev, dw, dkv, used in zip(rig.devices, p.raw_weights_gib, p.raw_kv_gib, p.raw_used_gib):
         if used <= _EPS:
             continue
@@ -249,8 +257,10 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
             discrete_active += 1
             discrete_pcie_bw.append(_clean_bw(dev.pcie_bw_gbs, default=16.0))
         share = (dw * GIB / gpu_w_bytes) if gpu_w_bytes > 0 else 0.0
-        dev_w_gb = (gpu_active_w_bytes * share) / GB
-        dev_active_gb = (gpu_active_w_bytes * share + dkv * GIB) / GB
+        state_share = state_rw_bytes if not first_active_assigned else 0.0
+        first_active_assigned = True
+        dev_w_gb = (gpu_active_w_bytes * share + state_share) / GB
+        dev_active_gb = (gpu_active_w_bytes * share + dkv * GIB + state_share) / GB
         bw = _clean_bw(dev.bw_gbs)
         if bw > 0:
             eff = _clean_eff(dev.efficiency)
@@ -265,8 +275,9 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
                 gpu_t_theo += dev_active_gb / bw
                 gpu_t_est += dev_active_gb / (bw * eff)
 
-    cpu_w_gb = cpu_active_w_bytes / GB
-    cpu_active_gb = (cpu_active_w_bytes + p.rem_kv_gib * GIB) / GB
+    cpu_state_bytes = state_rw_bytes if not first_active_assigned else 0.0
+    cpu_w_gb = (cpu_active_w_bytes + cpu_state_bytes) / GB
+    cpu_active_gb = (cpu_active_w_bytes + p.rem_kv_gib * GIB + cpu_state_bytes) / GB
     ram_bw = _clean_bw(rig.host_ram.bw_gbs)
     if ram_bw > 0:
         heff = _clean_eff(rig.host_ram.efficiency)
@@ -283,6 +294,11 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
         transfer_s = n_splits * max(0.0005, (max(0, card.n_layers) * 4096) / (min_pcie * GB))
     else:
         transfer_s = 0.0
+
+    # Each CPU-offloaded MoE layer forces 2 graph-split syncs (GPU attn -> CPU experts -> GPU residual).
+    if is_moe and discrete_active > 0 and cpu_active_w_bytes > 0 and routed_gpu_frac < 1.0 - _EPS:
+        offloaded_layers = max(1, round(max(1, card.n_layers) * (1.0 - routed_gpu_frac)))
+        transfer_s += offloaded_layers * 2 * 0.00012
 
     step_s_theo_d0 = gpu_t_theo_d0 + cpu_t_theo_d0 + transfer_s
     step_s_est_d0 = gpu_t_est_d0 + cpu_t_est_d0 + transfer_s

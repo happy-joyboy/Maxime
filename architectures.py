@@ -82,7 +82,7 @@ def _calc_dense(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -> ArchMe
 def _calc_swa(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -> ArchMetrics:
     loops = max(1, card.num_loops)
     swa_n = max(0, card.swa_layers)
-    full_n = card.full_attn_layers if card.full_attn_layers is not None else max(0, card.n_layers - swa_n)
+    full_n = max(0, card.full_attn_layers) if card.full_attn_layers is not None else max(0, card.n_layers - swa_n)
     ctx_clean = max(0, ctx)
     eff_ctx_swa = min(ctx_clean, card.swa_window) if card.swa_window > 0 else ctx_clean
     full_tok = _per_layer_kv_per_tok(card, k_bpe, v_bpe)
@@ -94,7 +94,9 @@ def _calc_swa(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -> ArchMetr
 
 def _calc_moe(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -> ArchMetrics:
     loops = max(1, card.num_loops)
-    if card.swa_layers > 0:
+    if card.kv_lora_rank > 0:
+        kv = _calc_mla(card, ctx, k_bpe, v_bpe).kv_bytes
+    elif card.swa_layers > 0:
         base = _calc_swa(card, ctx, k_bpe, v_bpe)
         kv = base.kv_bytes
     elif card.full_attn_layers is not None:
@@ -119,8 +121,9 @@ def _calc_hybrid_linear(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -
 def _calc_mla(card: ModelCard, ctx: int, k_bpe: float, v_bpe: float) -> ArchMetrics:
     del v_bpe  # MLA compresses K/V jointly into a single latent vector + RoPE dim.
     loops = max(1, card.num_loops)
-    attn_n = card.full_attn_layers if card.full_attn_layers is not None else max(0, card.n_layers)
-    kv = int(max(0, attn_n) * (card.kv_lora_rank + card.qk_rope_head_dim) * k_bpe * max(0, ctx) * loops)
+    attn_n = max(0, card.full_attn_layers) if card.full_attn_layers is not None else max(0, card.n_layers)
+    latent_dim = max(0, card.kv_lora_rank) + max(0, card.qk_rope_head_dim)
+    kv = int(attn_n * latent_dim * k_bpe * max(0, ctx) * loops)
     return ArchMetrics(kv_bytes=kv, fixed_state_bytes=0, active_weight_bytes=_calc_active_weight_bytes(card))
 
 

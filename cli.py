@@ -9,6 +9,7 @@ import sys
 
 from . import __version__
 from .gguf_card import card_from_gguf
+from .hf import cards_from_hf, search_hf_models
 from .probe import DEFAULT_RIG_PATH, init_rig_interactive, probe_rig_with_notes
 from .schema import FitReport, ModelCard, Rig, load_cards, load_rig
 from .solver import evaluate_model
@@ -31,6 +32,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--models", nargs="+", help="Path(s) to model card JSON file(s), GGUF(s), or director(ies).")
     p.add_argument("--from-gguf", help="Read a single GGUF file header directly.")
+    p.add_argument("--hf", help="Evaluate GGUF quants (or config.json fallback) from a Hugging Face repo ID.")
+    p.add_argument("--quant-filter", help="Substring filter for --hf GGUF quants (e.g. Q4_K_M, IQ4_XS).")
+    p.add_argument("--hf-quant", default="Q4_K_M", help="Quant used for --hf config.json fallback (default: Q4_K_M).")
+    p.add_argument("--search", help="Search Hugging Face Hub for GGUF repos (no rig required).")
+    p.add_argument("--sort", default="downloads", help="Sort order for --search (default: downloads).")
+    p.add_argument("--limit", type=int, default=15, help="Max results for --search (default: 15).")
+    p.add_argument("--author", help="Optional author/org filter for --search.")
     p.add_argument("--ctx", type=int, default=8192, help="Target context length (default: 8192).")
     p.add_argument("--kv", default="q8_0/q8_0", help="KV cache quant spec, e.g. q8_0/q4_0 (default: q8_0/q8_0).")
     p.add_argument("--include-mmproj", action="store_true", help="Include vision projector bytes.")
@@ -93,6 +101,17 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.search:
+        results = search_hf_models(args.search, sort=args.sort, limit=args.limit, author=args.author)
+        if args.as_json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(f"{'Repo ID':<50} {'Downloads':>10} {'Likes':>6} {'Updated':>10}")
+            print("-" * 80)
+            for item in results:
+                print(f"{item['id'][:50]:<50} {item['downloads']:>10} {item['likes']:>6} {item['lastModified']:>10}")
+        return 0
+
     probe_notes: list[str] = []
 
     if args.init_rig is not None:
@@ -125,6 +144,8 @@ def _run(argv: list[str] | None = None) -> int:
             cards.extend(load_cards(model_path))
     if args.from_gguf:
         cards.append(card_from_gguf(args.from_gguf))
+    if args.hf:
+        cards.extend(cards_from_hf(args.hf, quant_filter=args.quant_filter, quant_fallback=args.hf_quant))
 
     if not cards:
         if args.as_json:
@@ -147,6 +168,9 @@ def _run(argv: list[str] | None = None) -> int:
         )
         for card in cards
     ]
+    if args.hf:
+        tier_rank = {"ZERO_OFFLOAD": 0, "SAFE_HYBRID": 1, "SWAP_OOM": 2}
+        reports.sort(key=lambda r: (tier_rank.get(r.tier, 3), -r.est_tps))
 
     if args.as_json:
         payload = {"rig": rig.to_dict(), "reports": [r.to_dict() for r in reports]}

@@ -1,4 +1,4 @@
-# Maxime `v0.2.1`
+# Maxime `v0.3.0`
 
 A minimal, stdlib-only Python 3.10+ estimator for **whether a local LLM fits on a rig, how much context it can hold, and how fast it can decode**.
 
@@ -38,6 +38,16 @@ Export a standalone JSON model card from any local `.gguf`:
 python3 -m maxime --from-gguf path/to/model.gguf > card.json
 ```
 
+Search Hugging Face for GGUF repos (no rig required) or evaluate every quant in a repo **without downloading the weights** (reads only the GGUF header via HTTP `Range` requests, cached in `~/.cache/maxime/hf/`):
+
+```bash
+python3 -m maxime --search "qwen3.5" --sort downloads --limit 10
+python3 -m maxime --hf bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --ctx 16384 --kv q8_0/q4_0
+python3 -m maxime --hf bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --quant-filter IQ4_XS
+```
+
+For gated repos (Llama, Gemma), set the `HF_TOKEN` environment variable.
+
 Show models gated as `SWAP_OOM` (hidden by default):
 
 ```bash
@@ -54,6 +64,9 @@ python3 -m maxime --rig my_rig.json --models examples/models.json --show-oom
 - `--max-ram-spill FLOAT` — Cap host RAM offload in GiB (`0` = strict zero-offload).
 - `--slots INT` — Concurrent KV slots (default `1`).
 - `--include-mmproj` — Include vision projector bytes.
+- `--hf REPO_ID` — Zero-download Hugging Face evaluation via HTTP `Range` GGUF headers (falls back to `config.json` with `--hf-quant`).
+- `--quant-filter SUBSTR` — Filter `--hf` quants by substring (e.g. `IQ4_XS`, `Q4_K_M`).
+- `--search QUERY` — Live Hugging Face Hub GGUF repo search (with `--sort`, `--limit`, `--author`).
 - `--json` — Emit structured JSON output.
 
 ## Example Rig Profiles (`examples/`)
@@ -85,11 +98,11 @@ register_arch("my_arch", calc_my_arch)
 - `gguf_card.py` — Stdlib GGUF v2/v3 header reader (offset-based untied/PLE/routed-expert byte extraction, per-layer `head_count_kv` arrays, `full_attention_interval`, `sliding_window_pattern`, `num_loops`).
 - `probe.py` — Cross-platform hardware prober (Linux `nvidia-smi` + `amdgpu` sysfs + `/proc/meminfo`, macOS `sysctl` + Metal wired cap, basic Windows fallback).
 - `gpu_specs.json` — Community-editable GPU bandwidth lookup table & host RAM DDR presets.
-- `cli.py` — Thin `argparse` CLI (`--version`, `--init-rig`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`).
+- `hf.py` — Zero-download Hugging Face Hub client (search, multi-shard grouping, `HTTPRangeReader`, `config.json` fallback, ETag-keyed cache).
+- `cli.py` — Thin `argparse` CLI (`--version`, `--init-rig`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`, `--search`, `--hf`).
 
-## Roadmap (`v0.3+`)
+## Roadmap (`v0.4+`)
 
-- **v0.3** — Live Hugging Face search & remote GGUF header reader (`hf.py`: `/api/models?filter=gguf` + HTTP `Range` header reads + local JSON cache).
 - **v0.4** — Interactive TUI browser backed by `maxime` + `hf.py`.
 
 ## Tests
