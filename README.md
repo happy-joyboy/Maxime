@@ -1,4 +1,4 @@
-# Maxime `v0.2.0`
+# Maxime `v0.2.1`
 
 A minimal, stdlib-only Python 3.10+ estimator for **whether a local LLM fits on a rig, how much context it can hold, and how fast it can decode**.
 

@@ -654,7 +654,123 @@ class TestMaximeUnits(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertIn("0.2.0", ver.stdout)
+        self.assertIn("0.2.1", ver.stdout)
+
+    def test_tinkerman_fuzz_regressions(self) -> None:
+        import math
+        from maxime.probe import _parse_positive_float, init_rig_interactive
+
+        # 1) Corrupt GGUFs raise clean ValueError (never MemoryError / RecursionError / petabytes).
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_str = Path(tmp) / "bad_str.gguf"
+            bad_str.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 1 << 60))
+            with self.assertRaises(ValueError):
+                card_from_gguf(bad_str)
+
+            bad_arr = Path(tmp) / "bad_arr.gguf"
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+            _write_gguf_str(buf, "x")
+            buf += struct.pack("<IIQ", 9, 4, 1 << 63)
+            bad_arr.write_bytes(bytes(buf))
+            with self.assertRaises(ValueError):
+                card_from_gguf(bad_arr)
+
+            deep_arr = Path(tmp) / "deep_arr.gguf"
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+            _write_gguf_str(buf, "x")
+            buf += struct.pack("<I", 9) + struct.pack("<IQ", 9, 1) * 50 + struct.pack("<IQI", 4, 1, 42)
+            deep_arr.write_bytes(bytes(buf))
+            with self.assertRaises(ValueError):
+                card_from_gguf(deep_arr)
+
+            # Out-of-bounds tensor offsets and non-numeric / negative alignment clamp safely.
+            oob = Path(tmp) / "oob.gguf"
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 3, 3))
+            _write_gguf_str(buf, "general.architecture")
+            buf += struct.pack("<I", 8)
+            _write_gguf_str(buf, "dense")
+            _write_gguf_str(buf, "general.alignment")
+            buf += struct.pack("<Ii", 5, -32)
+            _write_gguf_str(buf, "dense.block_count")
+            buf += struct.pack("<I", 8)
+            _write_gguf_str(buf, "abc")
+            for name, off in [("token_embd.weight", 500), ("output.weight", 100), ("blk.0.ffn_gate_exps.weight", 1 << 50)]:
+                _write_gguf_str(buf, name)
+                buf += struct.pack("<IQIQ", 1, 4, 0, off)
+            oob.write_bytes(bytes(buf))
+            oc = card_from_gguf(oob)
+            self.assertLessEqual(oc.unstreamed_bytes, oc.file_size_bytes)
+            self.assertLessEqual(oc.routed_expert_bytes, oc.file_size_bytes)
+
+        # 2) Mixed discrete dGPU + unified APU reports SAFE_HYBRID & ram_spill_gib > 0 & DRAM-BW.
+        mixed_rig = Rig(
+            name="Mixed-15ARH7",
+            host_ram=HostRAM(total_gib=15.0, usable_gib=10.0, bw_gbs=50.0, efficiency=0.9),
+            devices=[
+                Device(name="dGPU", backend="CUDA", total_gib=6.0, usable_gib=5.5, bw_gbs=192.0, unified=False, pcie_bw_gbs=10.5, efficiency=0.9),
+                Device(name="APU", backend="Vulkan", total_gib=9.0, usable_gib=9.0, bw_gbs=50.0, unified=True, pcie_bw_gbs=50.0, efficiency=0.9),
+            ],
+        )
+        m8 = ModelCard(
+            name="Dense-8G",
+            arch="dense",
+            file_size_bytes=8 * GB,
+            total_params=14_000_000_000,
+            n_layers=40,
+            n_heads_kv=8,
+            head_dim_k=128,
+            max_ctx=32768,
+        )
+        rm = evaluate_model(mixed_rig, m8, ctx_target=4096, kv_quant="q8_0/q4_0")
+        self.assertEqual(rm.tier, "SAFE_HYBRID")
+        self.assertGreater(rm.ram_spill_gib, 0.0)
+        self.assertEqual(rm.bottleneck, "DRAM-BW")
+
+        # 3) Negative / non-finite values handled safely.
+        bad_card = ModelCard(
+            name="Bad-Neg",
+            arch="moe",
+            file_size_bytes=-10 * GB,
+            total_params=7_000_000_000,
+            active_params=-1_000_000_000,
+            n_layers=28,
+            n_heads_kv=-4,
+            head_dim_k=-128,
+            max_ctx=4096,
+            mmproj_bytes=-1 * GB,
+        )
+        rb = evaluate_model(mixed_rig, bad_card, ctx_target=-100, kv_quant="q8_0/q4_0", include_mmproj=True)
+        self.assertEqual(rb.weights_gib, 0.0)
+        self.assertGreaterEqual(rb.kv_gib, 0.0)
+        self.assertEqual(rb.ctx_target, 0)
+        self.assertLess(rb.est_tps_d0, 1000.0)
+        with self.assertRaises(ValueError):
+            calc_arch_metrics(m8, 1024, float("nan"), 1.0)
+        self.assertIsNone(_parse_positive_float("inf"))
+        self.assertIsNone(_parse_positive_float("nan"))
+
+        # 4) --init-rig handles EOF cleanly and writes finite JSON.
+        def _eof(_msg: str) -> str:
+            raise EOFError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_rig = Path(tmp) / "eof_rig.json"
+            rig_eof, _ = init_rig_interactive(output_path=out_rig, input_fn=_eof, output_fn=lambda _m: None)
+            self.assertTrue(math.isfinite(rig_eof.host_ram.bw_gbs))
+            self.assertTrue(out_rig.is_file())
+
+        # 5) CLI returns exit code 2 cleanly without Python traceback on bad input.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent.parent)
+        bad_cli = subprocess.run(
+            [sys.executable, "-m", "maxime", "--rig", str(EXAMPLES_DIR / "rtx3090_32gb_win.json"), "--from-gguf", "/nonexistent/nope.gguf"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(bad_cli.returncode, 2)
+        self.assertIn("Error:", bad_cli.stderr)
+        self.assertNotIn("Traceback", bad_cli.stderr)
 
 
 if __name__ == "__main__":

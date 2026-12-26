@@ -25,9 +25,25 @@ _SCALAR_FMTS: dict[int, tuple[str, int]] = {
     12: ("<d", 8),  # float64
 }
 _SKIP_ARRAY_LIMIT = 1024
+_MAX_STR_BYTES = 16 * 1024 * 1024
+_MAX_ARRAY_DEPTH = 8
+_MAX_TENSOR_DIMS = 16
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _read_exact(fh: BinaryIO, n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"Corrupt GGUF negative read length: {n}")
     data = fh.read(n)
     if len(data) != n:
         raise ValueError(f"Unexpected EOF in GGUF header (wanted {n} bytes, got {len(data)})")
@@ -42,40 +58,54 @@ def _read_u64(fh: BinaryIO) -> int:
     return struct.unpack("<Q", _read_exact(fh, 8))[0]
 
 
-def _read_str(fh: BinaryIO) -> str:
+def _check_remaining(fh: BinaryIO, n: int, file_size: int, label: str) -> None:
+    if n < 0 or n > max(0, file_size - fh.tell()):
+        raise ValueError(f"Corrupt GGUF {label} length ({n} exceeds remaining file bytes)")
+
+
+def _read_str(fh: BinaryIO, file_size: int) -> str:
     length = _read_u64(fh)
+    if length > _MAX_STR_BYTES:
+        raise ValueError(f"Corrupt GGUF string length ({length} > {_MAX_STR_BYTES})")
+    _check_remaining(fh, length, file_size, "string")
     return _read_exact(fh, length).decode("utf-8", errors="replace")
 
 
-def _skip_str(fh: BinaryIO) -> None:
+def _skip_str(fh: BinaryIO, file_size: int) -> None:
     length = _read_u64(fh)
+    _check_remaining(fh, length, file_size, "string")
     fh.seek(length, os.SEEK_CUR)
 
 
-def _read_value(fh: BinaryIO, vtype: int) -> Any:
+def _read_value(fh: BinaryIO, vtype: int, file_size: int, depth: int = 0) -> Any:
+    if depth > _MAX_ARRAY_DEPTH:
+        raise ValueError(f"GGUF array nesting too deep (>{_MAX_ARRAY_DEPTH})")
     if vtype in _SCALAR_FMTS:
         fmt, size = _SCALAR_FMTS[vtype]
         return struct.unpack(fmt, _read_exact(fh, size))[0]
     if vtype == 8:
-        return _read_str(fh)
+        return _read_str(fh, file_size)
     if vtype == 9:
         elem_type = _read_u32(fh)
         count = _read_u64(fh)
         if elem_type in _SCALAR_FMTS:
             _, size = _SCALAR_FMTS[elem_type]
+            _check_remaining(fh, count * size, file_size, "array")
             if count > _SKIP_ARRAY_LIMIT:
                 fh.seek(count * size, os.SEEK_CUR)
                 return None
-            return [_read_value(fh, elem_type) for _ in range(count)]
+            return [_read_value(fh, elem_type, file_size, depth + 1) for _ in range(count)]
         if elem_type == 8:
+            _check_remaining(fh, count, file_size, "string array")
             if count > _SKIP_ARRAY_LIMIT:
                 for _ in range(count):
-                    _skip_str(fh)
+                    _skip_str(fh, file_size)
                 return None
-            return [_read_str(fh) for _ in range(count)]
+            return [_read_str(fh, file_size) for _ in range(count)]
         # Nested array fallback: skip elements without retaining.
+        _check_remaining(fh, count, file_size, "nested array")
         for _ in range(count):
-            _read_value(fh, elem_type)
+            _read_value(fh, elem_type, file_size, depth + 1)
         return None
     raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
@@ -92,14 +122,16 @@ def _is_routed_expert_tensor(name: str) -> bool:
 
 
 def _compute_tensor_sizes(tensors: list[tuple[str, int]], data_bytes: int) -> dict[str, int]:
-    """Compute byte size of each tensor from sorted data offsets."""
+    """Compute byte size of each tensor from sorted data offsets, clamped to file bounds."""
     if not tensors:
         return {}
-    ordered = sorted(tensors, key=lambda item: item[1])
+    limit = max(0, data_bytes)
+    clamped = [(name, min(limit, max(0, offset))) for name, offset in tensors]
+    ordered = sorted(clamped, key=lambda item: item[1])
     sizes: dict[str, int] = {}
     for idx, (name, offset) in enumerate(ordered):
-        next_off = ordered[idx + 1][1] if idx + 1 < len(ordered) else data_bytes
-        sizes[name] = max(0, next_off - offset)
+        next_off = ordered[idx + 1][1] if idx + 1 < len(ordered) else limit
+        sizes[name] = max(0, min(limit, next_off) - offset)
     return sizes
 
 
@@ -144,22 +176,26 @@ def card_from_gguf(path: str | Path) -> ModelCard:
         kv_count = _read_u64(fh)
 
         for _ in range(kv_count):
-            key = _read_str(fh)
+            key = _read_str(fh, file_size)
             vtype = _read_u32(fh)
-            val = _read_value(fh, vtype)
+            val = _read_value(fh, vtype, file_size)
             if val is not None:
                 meta[key] = val
 
         for _ in range(tensor_count):
-            tname = _read_str(fh)
+            tname = _read_str(fh, file_size)
             n_dims = _read_u32(fh)
+            if n_dims > _MAX_TENSOR_DIMS:
+                raise ValueError(f"Corrupt GGUF tensor n_dims ({n_dims} > {_MAX_TENSOR_DIMS})")
             dims = struct.unpack(f"<{n_dims}Q", _read_exact(fh, n_dims * 8)) if n_dims else ()
             total_params += math.prod(dims) if dims else 0
             fh.seek(4, os.SEEK_CUR)  # ggml_type (u32)
             offset = _read_u64(fh)
             tensors.append((tname, offset))
 
-        alignment = int(meta.get("general.alignment", 32) or 32)
+        alignment = _safe_int(meta.get("general.alignment", 32), 32)
+        if alignment <= 0 or alignment > 65536:
+            alignment = 32
         pos = fh.tell()
         data_base = ((pos + alignment - 1) // alignment) * alignment
 
@@ -177,15 +213,15 @@ def card_from_gguf(path: str | Path) -> ModelCard:
     def _get(suffix: str, default: Any = 0) -> Any:
         return meta.get(f"{raw_arch}.{suffix}", default)
 
-    n_layers = int(_get("block_count", 0))
-    nextn = int(_get("nextn_predict_layers", 0) or 0)
+    n_layers = _safe_int(_get("block_count", 0))
+    nextn = _safe_int(_get("nextn_predict_layers", 0))
     eff_layers = max(1, n_layers - nextn) if n_layers > 0 else 0
 
-    n_heads = int(_get("attention.head_count", 0))
+    n_heads = _safe_int(_get("attention.head_count", 0))
     n_heads_kv_raw = _get("attention.head_count_kv", n_heads)
     full_attn_layers: int | None = None
     if isinstance(n_heads_kv_raw, list):
-        nonzero = [int(x) for x in n_heads_kv_raw if int(x) > 0]
+        nonzero = [_safe_int(x) for x in n_heads_kv_raw if _safe_int(x) > 0]
         if not nonzero:
             n_heads_kv = 0
             full_attn_layers = 0
@@ -194,29 +230,30 @@ def card_from_gguf(path: str | Path) -> ModelCard:
             if len(nonzero) < eff_layers:
                 full_attn_layers = len(nonzero)
     else:
-        n_heads_kv = int(n_heads_kv_raw or n_heads)
+        n_heads_kv = _safe_int(n_heads_kv_raw, n_heads) or n_heads
 
-    embd = int(_get("embedding_length", 0))
+    embd = _safe_int(_get("embedding_length", 0))
     default_dim = (embd // n_heads) if (embd > 0 and n_heads > 0) else 0
-    head_dim_k = int(_get("attention.key_length", default_dim) or default_dim)
+    head_dim_k = _safe_int(_get("attention.key_length", default_dim), default_dim) or default_dim
     head_dim_v_raw = _get("attention.value_length", None)
-    head_dim_v = int(head_dim_v_raw) if head_dim_v_raw else None
-    swa_k_raw = _get("attention.key_length_swa", None)
-    swa_head_dim_k = int(swa_k_raw) if swa_k_raw else None
-    swa_v_raw = _get("attention.value_length_swa", None)
-    swa_head_dim_v = int(swa_v_raw) if swa_v_raw else None
+    head_dim_v_val = _safe_int(head_dim_v_raw)
+    head_dim_v = head_dim_v_val if head_dim_v_val > 0 else None
+    swa_k_val = _safe_int(_get("attention.key_length_swa", None))
+    swa_head_dim_k = swa_k_val if swa_k_val > 0 else None
+    swa_v_val = _safe_int(_get("attention.value_length_swa", None))
+    swa_head_dim_v = swa_v_val if swa_v_val > 0 else None
 
-    max_ctx = int(_get("context_length", 4096) or 4096)
-    n_experts = int(_get("expert_count", 0) or 0)
-    n_experts_used = int(_get("expert_used_count", 0) or 0)
-    swa_window = int(_get("attention.sliding_window", 0) or 0)
-    shared_kv_layers = int(_get("attention.shared_kv_layers", 0) or 0)
-    kv_lora_rank = int(_get("attention.kv_lora_rank", 0) or 0)
-    qk_rope_head_dim = int(_get("attention.qk_rope_head_dim", 0) or 0)
-    full_attn_interval = int(_get("full_attention_interval", 0) or 0)
-    ssm_state = int(_get("ssm.state_size", 0) or 0)
-    ssm_inner = int(_get("ssm.inner_size", 0) or 0)
-    num_loops = max(1, int(_get("num_loops", 1) or 1))
+    max_ctx = _safe_int(_get("context_length", 4096), 4096) or 4096
+    n_experts = max(0, _safe_int(_get("expert_count", 0)))
+    n_experts_used = max(0, _safe_int(_get("expert_used_count", 0)))
+    swa_window = max(0, _safe_int(_get("attention.sliding_window", 0)))
+    shared_kv_layers = max(0, _safe_int(_get("attention.shared_kv_layers", 0)))
+    kv_lora_rank = max(0, _safe_int(_get("attention.kv_lora_rank", 0)))
+    qk_rope_head_dim = max(0, _safe_int(_get("attention.qk_rope_head_dim", 0)))
+    full_attn_interval = max(0, _safe_int(_get("full_attention_interval", 0)))
+    ssm_state = max(0, _safe_int(_get("ssm.state_size", 0)))
+    ssm_inner = max(0, _safe_int(_get("ssm.inner_size", 0)))
+    num_loops = max(1, _safe_int(_get("num_loops", 1), 1))
 
     if full_attn_interval > 1 and full_attn_layers is None:
         full_attn_layers = eff_layers // full_attn_interval

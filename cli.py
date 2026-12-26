@@ -84,6 +84,14 @@ def _format_table(rig: Rig, reports: list[FitReport], show_oom: bool) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     probe_notes: list[str] = []
 

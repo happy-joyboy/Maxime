@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable
 
 from .schema import ModelCard
@@ -19,15 +20,15 @@ ArchFn = Callable[[ModelCard, int, float, float], ArchMetrics]
 
 
 def _head_dim_v(card: ModelCard) -> int:
-    return card.head_dim_v if card.head_dim_v is not None else card.head_dim_k
+    return max(0, card.head_dim_v if card.head_dim_v is not None else card.head_dim_k)
 
 
 def _per_layer_kv_per_tok(card: ModelCard, k_bpe: float, v_bpe: float) -> float:
-    return card.n_heads_kv * (card.head_dim_k * k_bpe + _head_dim_v(card) * v_bpe)
+    return max(0, card.n_heads_kv) * (max(0, card.head_dim_k) * k_bpe + _head_dim_v(card) * v_bpe)
 
 
 def _moe_active_ratio(card: ModelCard) -> float:
-    if card.active_params is not None and card.total_params > 0:
+    if card.active_params is not None and card.active_params > 0 and card.total_params > 0:
         ratio = card.active_params / card.total_params
     elif card.n_experts > 0:
         shared = min(1.0, max(0.0, card.shared_weight_ratio))
@@ -44,7 +45,7 @@ def _calc_active_weight_bytes(card: ModelCard) -> int:
     Subtracts unstreamed lookup tables (untied token_embd.weight, PLE tables)
     and inactive routed MoE experts, then scales by num_loops for looped models.
     """
-    base_total = max(0, card.file_size_bytes - max(0, card.unstreamed_bytes))
+    base_total = max(0, max(0, card.file_size_bytes) - max(0, card.unstreamed_bytes))
     if card.routed_expert_bytes > 0 and card.n_experts > 0:
         r_moe = min(1.0, max(0.0, card.n_experts_used / card.n_experts))
         active = max(0, base_total - int(card.routed_expert_bytes * (1.0 - r_moe)))
@@ -54,11 +55,14 @@ def _calc_active_weight_bytes(card: ModelCard) -> int:
 
 
 def _swa_per_layer_kv(card: ModelCard, k_bpe: float, v_bpe: float) -> float:
-    dk = card.swa_head_dim_k if card.swa_head_dim_k is not None else card.head_dim_k
-    dv = card.swa_head_dim_v if card.swa_head_dim_v is not None else (
-        card.swa_head_dim_k if card.swa_head_dim_k is not None else _head_dim_v(card)
+    dk = max(0, card.swa_head_dim_k if card.swa_head_dim_k is not None else card.head_dim_k)
+    dv = max(
+        0,
+        card.swa_head_dim_v
+        if card.swa_head_dim_v is not None
+        else (card.swa_head_dim_k if card.swa_head_dim_k is not None else _head_dim_v(card)),
     )
-    return card.n_heads_kv * (dk * k_bpe + dv * v_bpe)
+    return max(0, card.n_heads_kv) * (dk * k_bpe + dv * v_bpe)
 
 
 def _shared_kv_scale(card: ModelCard, kv_layers: int) -> float:
@@ -142,6 +146,8 @@ def calc_arch_metrics(
     v_bpe: float,
 ) -> tuple[ArchMetrics, list[str]]:
     """Dispatch KV/state/active-weight calculation, falling back to dense."""
+    if not (math.isfinite(k_bpe) and math.isfinite(v_bpe)) or k_bpe < 0 or v_bpe < 0:
+        raise ValueError(f"k_bpe and v_bpe must be finite and >= 0 (got {k_bpe}, {v_bpe})")
     key = card.arch.strip().lower()
     handler = ARCH_HANDLERS.get(key)
     warns: list[str] = []

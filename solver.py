@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from .architectures import ArchMetrics, calc_arch_metrics
@@ -48,6 +49,18 @@ def estimate_scratch_bytes(card: ModelCard, ctx: int) -> int:
     return min(768 * MIB, 256 * MIB + min(max(0, ctx), 32768) * 8 * KIB)
 
 
+def _clean_eff(val: float) -> float:
+    if not math.isfinite(val) or val <= 0:
+        return 0.80
+    return min(1.0, max(0.05, val))
+
+
+def _clean_bw(val: float, default: float = 0.0) -> float:
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return val
+
+
 def _place_on_devices(
     rig: Rig,
     card: ModelCard,
@@ -61,7 +74,7 @@ def _place_on_devices(
     metrics, arch_warns = calc_arch_metrics(card, ctx, k_bpe, v_bpe)
     slots = max(1, concurrent_slots)
 
-    total_weights_bytes = card.file_size_bytes + (card.mmproj_bytes if include_mmproj else 0)
+    total_weights_bytes = max(0, card.file_size_bytes) + (max(0, card.mmproj_bytes) if include_mmproj else 0)
     kv_bytes_total = (metrics.kv_bytes + metrics.fixed_state_bytes) * slots
     scratch_bytes = estimate_scratch_bytes(card, ctx)
 
@@ -136,11 +149,11 @@ def _place_on_devices(
             }
         )
 
-    ram_spill_gib = rem_w_gib + rem_kv_gib + rem_sc_gib
-    ram_headroom_gib = rig.host_ram.usable_gib - (unified_used_gib + ram_spill_gib)
-
     has_unified = any(d.unified for d in rig.devices)
     has_discrete = any(not d.unified for d in rig.devices)
+    # On mixed dGPU + unified APU rigs, memory placed on the unified APU is system DDR5 RAM spill.
+    ram_spill_gib = rem_w_gib + rem_kv_gib + rem_sc_gib + (unified_used_gib if has_discrete else 0.0)
+    ram_headroom_gib = rig.host_ram.usable_gib - (rem_w_gib + rem_kv_gib + rem_sc_gib + unified_used_gib)
     vram_headroom_gib = ram_headroom_gib if (has_unified and not has_discrete) else discrete_free_gib
 
     # Hard tier gate: never mark OOM or over-limit spill as runnable.
@@ -218,41 +231,56 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
     gpu_t_est = 0.0
     gpu_t_theo_d0 = 0.0
     gpu_t_est_d0 = 0.0
+    cpu_t_theo = 0.0
+    cpu_t_est = 0.0
+    cpu_t_theo_d0 = 0.0
+    cpu_t_est_d0 = 0.0
     discrete_active = 0
+    unified_active = 0
     discrete_pcie_bw: list[float] = []
+    has_discrete = any(not d.unified for d in rig.devices)
 
     for dev, dw, dkv, used in zip(rig.devices, p.raw_weights_gib, p.raw_kv_gib, p.raw_used_gib):
         if used <= _EPS:
             continue
-        if not dev.unified:
+        if dev.unified:
+            unified_active += 1
+        else:
             discrete_active += 1
-            discrete_pcie_bw.append(dev.pcie_bw_gbs)
+            discrete_pcie_bw.append(_clean_bw(dev.pcie_bw_gbs, default=16.0))
         share = (dw * GIB / gpu_w_bytes) if gpu_w_bytes > 0 else 0.0
         dev_w_gb = (gpu_active_w_bytes * share) / GB
         dev_active_gb = (gpu_active_w_bytes * share + dkv * GIB) / GB
-        if dev.bw_gbs > 0:
-            eff = max(0.05, dev.efficiency)
-            gpu_t_theo_d0 += dev_w_gb / dev.bw_gbs
-            gpu_t_est_d0 += dev_w_gb / (dev.bw_gbs * eff)
-            gpu_t_theo += dev_active_gb / dev.bw_gbs
-            gpu_t_est += dev_active_gb / (dev.bw_gbs * eff)
+        bw = _clean_bw(dev.bw_gbs)
+        if bw > 0:
+            eff = _clean_eff(dev.efficiency)
+            if dev.unified and has_discrete:
+                cpu_t_theo_d0 += dev_w_gb / bw
+                cpu_t_est_d0 += dev_w_gb / (bw * eff)
+                cpu_t_theo += dev_active_gb / bw
+                cpu_t_est += dev_active_gb / (bw * eff)
+            else:
+                gpu_t_theo_d0 += dev_w_gb / bw
+                gpu_t_est_d0 += dev_w_gb / (bw * eff)
+                gpu_t_theo += dev_active_gb / bw
+                gpu_t_est += dev_active_gb / (bw * eff)
 
     cpu_w_gb = cpu_active_w_bytes / GB
     cpu_active_gb = (cpu_active_w_bytes + p.rem_kv_gib * GIB) / GB
-    if rig.host_ram.bw_gbs > 0:
-        heff = max(0.05, rig.host_ram.efficiency)
-        cpu_t_theo_d0 = cpu_w_gb / rig.host_ram.bw_gbs
-        cpu_t_est_d0 = cpu_w_gb / (rig.host_ram.bw_gbs * heff)
-        cpu_t_theo = cpu_active_gb / rig.host_ram.bw_gbs
-        cpu_t_est = cpu_active_gb / (rig.host_ram.bw_gbs * heff)
-    else:
-        cpu_t_theo_d0 = cpu_t_est_d0 = cpu_t_theo = cpu_t_est = 0.0
+    ram_bw = _clean_bw(rig.host_ram.bw_gbs)
+    if ram_bw > 0:
+        heff = _clean_eff(rig.host_ram.efficiency)
+        cpu_t_theo_d0 += cpu_w_gb / ram_bw
+        cpu_t_est_d0 += cpu_w_gb / (ram_bw * heff)
+        cpu_t_theo += cpu_active_gb / ram_bw
+        cpu_t_est += cpu_active_gb / (ram_bw * heff)
 
-    # Exclude unified GPUs from PCIe split latency (no discrete bus crossing).
-    n_splits = max(0, discrete_active - 1) + (1 if discrete_active > 0 and p.ram_spill_gib > _EPS else 0)
+    # Pure unified rigs have no PCIe crossing; mixed dGPU + unified/RAM splits do.
+    ram_or_apu_spill = (p.ram_spill_gib > _EPS) or (unified_active > 0)
+    n_splits = max(0, discrete_active - 1) + (1 if discrete_active > 0 and ram_or_apu_spill else 0)
     if n_splits > 0 and discrete_pcie_bw:
         min_pcie = max(1.0, min(discrete_pcie_bw))
-        transfer_s = n_splits * max(0.0005, (card.n_layers * 4096) / (min_pcie * GB))
+        transfer_s = n_splits * max(0.0005, (max(0, card.n_layers) * 4096) / (min_pcie * GB))
     else:
         transfer_s = 0.0
 
@@ -311,6 +339,7 @@ def evaluate_model(
     concurrent_slots: int = 1,
 ) -> FitReport:
     """Evaluate how a model fits on a rig and estimate its roofline decode speed."""
+    ctx_target = max(0, ctx_target)
     k_bpe, v_bpe = parse_kv_quant(kv_quant)
     warns = sanity_check_card(card)
     placement = _place_on_devices(

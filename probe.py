@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 from pathlib import Path
 import platform
 import re
@@ -286,9 +287,16 @@ def probe_rig() -> Rig:
 def _parse_positive_float(raw: str) -> float | None:
     try:
         val = float(raw)
-        return val if val > 0 else None
+        return val if (math.isfinite(val) and val > 0) else None
     except ValueError:
         return None
+
+
+def _prompt(input_fn: Callable[[str], str], msg: str) -> str:
+    try:
+        return input_fn(msg).strip()
+    except EOFError:
+        return ""
 
 
 def init_rig_interactive(
@@ -306,7 +314,7 @@ def init_rig_interactive(
     for note in notes:
         output_fn(f"  Note: {note}")
 
-    entered_name = input_fn(f"Rig name [{rig.name}]: ").strip()
+    entered_name = _prompt(input_fn, f"Rig name [{rig.name}]: ")
     if entered_name:
         rig.name = entered_name
 
@@ -314,7 +322,10 @@ def init_rig_interactive(
     output_fn("\nHost RAM sustained bandwidth:")
     for idx, preset in enumerate(ram_presets, start=1):
         output_fn(f"  [{idx}] {preset['label']} — {preset['bw_gbs']:.1f} GB/s")
-    ram_raw = input_fn(f"Choose preset [1-{len(ram_presets)}], enter GB/s, or Enter to keep [{rig.host_ram.bw_gbs:.1f}]: ").strip()
+    ram_raw = _prompt(
+        input_fn,
+        f"Choose preset [1-{len(ram_presets)}], enter GB/s, or Enter to keep [{rig.host_ram.bw_gbs:.1f}]: ",
+    )
     if ram_raw:
         if ram_raw.isdigit() and 1 <= int(ram_raw) <= len(ram_presets):
             rig.host_ram.bw_gbs = float(ram_presets[int(ram_raw) - 1]["bw_gbs"])
@@ -334,7 +345,7 @@ def init_rig_interactive(
             dev.pcie_bw_gbs = rig.host_ram.bw_gbs
             output_fn(f"  Unified APU synced to Host RAM bandwidth: {dev.bw_gbs:.1f} GB/s")
             continue
-        dev_raw = input_fn(f"  Memory bandwidth in GB/s [Enter to keep {dev.bw_gbs:.1f}]: ").strip()
+        dev_raw = _prompt(input_fn, f"  Memory bandwidth in GB/s [Enter to keep {dev.bw_gbs:.1f}]: ")
         if dev_raw:
             parsed = _parse_positive_float(dev_raw)
             if parsed is not None:

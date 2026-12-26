@@ -142,11 +142,31 @@ def sanity_check_card(card: ModelCard) -> list[str]:
         warns.append("n_layers must be > 0")
     if card.max_ctx <= 0:
         warns.append("max_ctx must be > 0")
-    if card.active_params is not None and card.total_params > 0:
-        if card.active_params > card.total_params:
+    if card.active_params is not None:
+        if card.active_params < 0:
+            warns.append(f"active_params ({card.active_params}) must be >= 0")
+        elif card.total_params > 0 and card.active_params > card.total_params:
             warns.append(
                 f"active_params ({card.active_params}) exceeds total_params ({card.total_params})"
             )
+    if card.n_heads_kv < 0:
+        warns.append("n_heads_kv must be >= 0")
+    if card.head_dim_k < 0:
+        warns.append("head_dim_k must be >= 0")
+    if card.head_dim_v is not None and card.head_dim_v < 0:
+        warns.append("head_dim_v must be >= 0")
+    if card.mmproj_bytes < 0:
+        warns.append("mmproj_bytes must be >= 0")
+    if card.n_experts < 0 or card.n_experts_used < 0:
+        warns.append("n_experts and n_experts_used must be >= 0")
+    if card.file_size_bytes > 0 and card.unstreamed_bytes > card.file_size_bytes:
+        warns.append(
+            f"unstreamed_bytes ({card.unstreamed_bytes}) exceeds file_size_bytes ({card.file_size_bytes})"
+        )
+    if card.file_size_bytes > 0 and card.routed_expert_bytes > card.file_size_bytes:
+        warns.append(
+            f"routed_expert_bytes ({card.routed_expert_bytes}) exceeds file_size_bytes ({card.file_size_bytes})"
+        )
     if card.file_size_bytes > 0 and card.total_params > 0:
         bpw = (card.file_size_bytes * 8.0) / card.total_params
         if bpw < 1.2 or bpw > 34.0:

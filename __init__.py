@@ -1,6 +1,6 @@
 """Maxime: portable, stdlib-only local LLM fit & roofline estimator."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .architectures import ARCH_HANDLERS, ArchMetrics, calc_arch_metrics, register_arch
 from .gguf_card import card_from_gguf
