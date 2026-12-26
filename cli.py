@@ -1,0 +1,124 @@
+"""Command-line interface for Maxime."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import __version__
+from .gguf_card import card_from_gguf
+from .probe import probe_rig_with_notes
+from .schema import FitReport, ModelCard, Rig, load_cards, load_rig
+from .solver import evaluate_model
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="maxime",
+        description="Portable local LLM fit & roofline estimator (stdlib only).",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--rig", help="Path to rig JSON file.")
+    p.add_argument("--probe-rig", action="store_true", help="Probe the current machine's RAM/GPUs.")
+    p.add_argument("--models", nargs="+", help="Path(s) to model card JSON file(s), GGUF(s), or director(ies).")
+    p.add_argument("--from-gguf", help="Read a single GGUF file header directly.")
+    p.add_argument("--ctx", type=int, default=8192, help="Target context length (default: 8192).")
+    p.add_argument("--kv", default="q8_0/q8_0", help="KV cache quant spec, e.g. q8_0/q4_0 (default: q8_0/q8_0).")
+    p.add_argument("--include-mmproj", action="store_true", help="Include vision projector bytes.")
+    p.add_argument("--max-ram-spill", type=float, default=None, help="Maximum allowed host RAM spill in GiB.")
+    p.add_argument("--slots", type=int, default=1, help="Concurrent KV cache slots (default: 1).")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    p.add_argument("--show-oom", action="store_true", help="Include SWAP_OOM rows in table output.")
+    return p
+
+
+def _format_rig(rig: Rig, notes: list[str]) -> str:
+    lines = [f"Rig: {rig.name}"]
+    hr = rig.host_ram
+    lines.append(
+        f"  Host RAM: {hr.total_gib:.2f} GiB total, {hr.usable_gib:.2f} GiB usable, "
+        f"{hr.bw_gbs:.1f} GB/s (eff {hr.efficiency:.2f})"
+    )
+    if rig.devices:
+        for d in rig.devices:
+            tag = " [unified]" if d.unified else ""
+            lines.append(
+                f"  Device:   {d.name} ({d.backend}){tag} — {d.total_gib:.2f} GiB total, "
+                f"{d.usable_gib:.2f} GiB usable, {d.bw_gbs:.1f} GB/s, PCIe {d.pcie_bw_gbs:.1f} GB/s"
+            )
+    else:
+        lines.append("  Device:   (none detected)")
+    for note in notes:
+        lines.append(f"  Note:     {note}")
+    return "\n".join(lines)
+
+
+def _format_table(rig: Rig, reports: list[FitReport], show_oom: bool) -> str:
+    visible = reports if show_oom else [r for r in reports if r.tier != "SWAP_OOM"]
+    hidden = len(reports) - len(visible)
+    lines = [
+        f"Rig: {rig.name} | ctx={reports[0].ctx_target if reports else 0} | kv={reports[0].kv_quant if reports else ''}",
+        f"{'Model':<32} {'Arch':<13} {'Tier':<12} {'W(GiB)':>7} {'KV(GiB)':>7} {'Spill':>7} {'D0 t/s':>7} {'Ctx t/s':>7} {'MaxCtx0':>8} {'MaxCtxH':>8}  {'Bottleneck'}",
+        "-" * 128,
+    ]
+    for r in visible:
+        lines.append(
+            f"{r.model_name[:32]:<32} {r.arch:<13} {r.tier:<12} "
+            f"{r.weights_gib:>7.2f} {r.kv_gib:>7.2f} {r.ram_spill_gib:>7.2f} "
+            f"{r.est_tps_d0:>7.1f} {r.est_tps:>7.1f} {r.max_ctx_zero_offload:>8} {r.max_ctx_hybrid:>8}  {r.bottleneck}"
+        )
+        for w in r.warnings:
+            lines.append(f"    ! {w}")
+    if hidden > 0:
+        lines.append(f"\n({hidden} model(s) gated as SWAP_OOM; pass --show-oom to inspect)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    probe_notes: list[str] = []
+
+    if args.rig:
+        rig = load_rig(args.rig)
+    elif args.probe_rig:
+        rig, probe_notes = probe_rig_with_notes()
+    else:
+        print("Error: specify --rig <path> or --probe-rig", file=sys.stderr)
+        return 2
+
+    cards: list[ModelCard] = []
+    if args.models:
+        for model_path in args.models:
+            cards.extend(load_cards(model_path))
+    if args.from_gguf:
+        cards.append(card_from_gguf(args.from_gguf))
+
+    if not cards:
+        if args.as_json:
+            for note in probe_notes:
+                print(f"Note: {note}", file=sys.stderr)
+            print(json.dumps(rig.to_dict(), indent=2))
+        else:
+            print(_format_rig(rig, probe_notes))
+        return 0
+
+    reports = [
+        evaluate_model(
+            rig,
+            card,
+            ctx_target=args.ctx,
+            kv_quant=args.kv,
+            include_mmproj=args.include_mmproj,
+            max_ram_spill_gib=args.max_ram_spill,
+            concurrent_slots=args.slots,
+        )
+        for card in cards
+    ]
+
+    if args.as_json:
+        payload = {"rig": rig.to_dict(), "reports": [r.to_dict() for r in reports]}
+        print(json.dumps(payload, indent=2))
+    else:
+        print(_format_table(rig, reports, args.show_oom))
+    return 0

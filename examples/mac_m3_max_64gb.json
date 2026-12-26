@@ -1,0 +1,23 @@
+{
+  "name": "MacBook-Pro-M3-Max-64GB",
+  "host_ram": {
+    "total_gib": 64.0,
+    "usable_gib": 52.0,
+    "bw_gbs": 400.0,
+    "os_reserve_gib": 12.0,
+    "efficiency": 0.82
+  },
+  "devices": [
+    {
+      "name": "Apple M3 Max GPU",
+      "backend": "Metal",
+      "total_gib": 48.0,
+      "usable_gib": 48.0,
+      "bw_gbs": 400.0,
+      "unified": true,
+      "pcie_bw_gbs": 400.0,
+      "reserved_gib": 0.0,
+      "efficiency": 0.82
+    }
+  ]
+}

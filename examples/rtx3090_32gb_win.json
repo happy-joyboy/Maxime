@@ -1,0 +1,23 @@
+{
+  "name": "RTX-3090-32GB-Win",
+  "host_ram": {
+    "total_gib": 32.0,
+    "usable_gib": 24.0,
+    "bw_gbs": 45.0,
+    "os_reserve_gib": 8.0,
+    "efficiency": 0.78
+  },
+  "devices": [
+    {
+      "name": "NVIDIA GeForce RTX 3090",
+      "backend": "CUDA",
+      "total_gib": 24.0,
+      "usable_gib": 23.0,
+      "bw_gbs": 936.0,
+      "unified": false,
+      "pcie_bw_gbs": 25.0,
+      "reserved_gib": 0.5,
+      "efficiency": 0.80
+    }
+  ]
+}

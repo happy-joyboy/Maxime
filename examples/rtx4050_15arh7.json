@@ -1,0 +1,23 @@
+{
+  "name": "RTX-4050-15ARH7",
+  "host_ram": {
+    "total_gib": 14.81,
+    "usable_gib": 10.94,
+    "bw_gbs": 51.5,
+    "os_reserve_gib": 3.87,
+    "efficiency": 0.95
+  },
+  "devices": [
+    {
+      "name": "NVIDIA GeForce RTX 4050 Laptop",
+      "backend": "CUDA",
+      "total_gib": 6.0,
+      "usable_gib": 5.98,
+      "bw_gbs": 192.0,
+      "unified": false,
+      "pcie_bw_gbs": 10.5,
+      "reserved_gib": 0.0,
+      "efficiency": 0.90
+    }
+  ]
+}
