@@ -3,59 +3,34 @@
 from __future__ import annotations
 
 import glob
+import json
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
+from typing import Any, Callable
 
 from .schema import GIB, Device, HostRAM, Rig
 
-# Approximate peak memory bandwidths (GB/s) for common GPUs / Apple Silicon.
-# Fallback only: users can override exact bw_gbs in their rig JSON.
-_GPU_BW_GBS: list[tuple[str, float]] = [
-    ("h100", 3350.0),
-    ("a100", 1935.0),
-    ("5090", 1792.0),
-    ("4090", 1008.0),
-    ("5080", 960.0),
-    ("3090", 936.0),
-    ("3080 ti", 912.0),
-    ("7900 xtx", 960.0),
-    ("7900 xt", 800.0),
-    ("3080", 760.0),
-    ("4080 super", 736.0),
-    ("4080", 717.0),
-    ("5070 ti", 896.0),
-    ("5070", 672.0),
-    ("7800 xt", 624.0),
-    ("6800 xt", 512.0),
-    ("4070 ti", 504.0),
-    ("4070", 504.0),
-    ("3070", 448.0),
-    ("3060 ti", 448.0),
-    ("6700 xt", 384.0),
-    ("3060", 360.0),
-    ("4060 ti", 288.0),
-    ("4060", 272.0),
-    ("4050", 192.0),
-    ("3050", 224.0),
-    ("m4 ultra", 800.0),
-    ("m4 max", 546.0),
-    ("m4 pro", 273.0),
-    ("m4", 120.0),
-    ("m3 max", 400.0),
-    ("m3 pro", 150.0),
-    ("m3", 100.0),
-    ("m2 ultra", 800.0),
-    ("m2 max", 400.0),
-    ("m2 pro", 200.0),
-    ("m2", 100.0),
-    ("m1 ultra", 800.0),
-    ("m1 max", 400.0),
-    ("m1 pro", 200.0),
-    ("m1", 68.0),
-]
+DEFAULT_RIG_PATH = Path.home() / ".config" / "maxime" / "rig.json"
+_SPECS_PATH = Path(__file__).with_name("gpu_specs.json")
+
+
+def load_gpu_specs(path: Path | None = None) -> tuple[list[tuple[str, float]], list[dict[str, Any]]]:
+    """Load editable GPU bandwidth entries and RAM presets from gpu_specs.json."""
+    target = path or _SPECS_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [], []
+    gpus = [(str(item[0]).lower(), float(item[1])) for item in data.get("gpus", []) if len(item) >= 2]
+    presets = [
+        {"label": str(p["label"]), "bw_gbs": float(p["bw_gbs"])}
+        for p in data.get("ram_presets", [])
+        if isinstance(p, dict) and "label" in p and "bw_gbs" in p
+    ]
+    return gpus, presets
 
 _PCIE_GBS_PER_LANE: dict[int, float] = {
     1: 0.250,
@@ -93,7 +68,8 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str:
 
 def _guess_bw_gbs(name: str, default: float = 200.0) -> tuple[float, bool]:
     low = name.lower()
-    for token, bw in _GPU_BW_GBS:
+    gpus, _ = load_gpu_specs()
+    for token, bw in gpus:
         if token in low:
             return bw, True
     return default, False
@@ -305,3 +281,65 @@ def probe_rig() -> Rig:
     """Probe the current machine and return a Rig."""
     rig, _ = probe_rig_with_notes()
     return rig
+
+
+def _parse_positive_float(raw: str) -> float | None:
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def init_rig_interactive(
+    output_path: Path | None = None,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> tuple[Rig, Path]:
+    """Probe live hardware, prompt for missing bandwidth numbers, and save rig JSON."""
+    rig, notes = probe_rig_with_notes()
+    _, ram_presets = load_gpu_specs()
+    target = Path(output_path) if output_path is not None else DEFAULT_RIG_PATH
+
+    output_fn(f"Detected rig: {rig.name}")
+    output_fn(f"  Host RAM: {rig.host_ram.total_gib:.2f} GiB total, {rig.host_ram.usable_gib:.2f} GiB usable")
+    for note in notes:
+        output_fn(f"  Note: {note}")
+
+    entered_name = input_fn(f"Rig name [{rig.name}]: ").strip()
+    if entered_name:
+        rig.name = entered_name
+
+    # Prompt for host RAM bandwidth (with presets from gpu_specs.json).
+    output_fn("\nHost RAM sustained bandwidth:")
+    for idx, preset in enumerate(ram_presets, start=1):
+        output_fn(f"  [{idx}] {preset['label']} — {preset['bw_gbs']:.1f} GB/s")
+    ram_raw = input_fn(f"Choose preset [1-{len(ram_presets)}], enter GB/s, or Enter to keep [{rig.host_ram.bw_gbs:.1f}]: ").strip()
+    if ram_raw:
+        if ram_raw.isdigit() and 1 <= int(ram_raw) <= len(ram_presets):
+            rig.host_ram.bw_gbs = float(ram_presets[int(ram_raw) - 1]["bw_gbs"])
+        else:
+            parsed = _parse_positive_float(ram_raw)
+            if parsed is not None:
+                rig.host_ram.bw_gbs = parsed
+
+    # Confirm or override bandwidth for each detected device.
+    for dev in rig.devices:
+        output_fn(
+            f"\nDevice: {dev.name} ({dev.backend}) — "
+            f"{dev.usable_gib:.2f} GiB usable, PCIe {dev.pcie_bw_gbs:.1f} GB/s"
+        )
+        if dev.unified and dev.backend == "Vulkan":
+            dev.bw_gbs = rig.host_ram.bw_gbs
+            dev.pcie_bw_gbs = rig.host_ram.bw_gbs
+            output_fn(f"  Unified APU synced to Host RAM bandwidth: {dev.bw_gbs:.1f} GB/s")
+            continue
+        dev_raw = input_fn(f"  Memory bandwidth in GB/s [Enter to keep {dev.bw_gbs:.1f}]: ").strip()
+        if dev_raw:
+            parsed = _parse_positive_float(dev_raw)
+            if parsed is not None:
+                dev.bw_gbs = parsed
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(rig.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return rig, target

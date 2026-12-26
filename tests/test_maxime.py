@@ -616,6 +616,46 @@ class TestMaximeUnits(unittest.TestCase):
         rep_tiny = evaluate_model(rig, tiny_moe, ctx_target=16384, kv_quant="q8_0/q4_0")
         self.assertTrue(any("<1.5 GB/tok" in w for w in rep_tiny.warnings))
 
+    def test_gpu_specs_and_init_rig_interactive(self) -> None:
+        from maxime.probe import _guess_bw_gbs, init_rig_interactive, load_gpu_specs
+
+        gpus, presets = load_gpu_specs()
+        self.assertGreater(len(gpus), 20)
+        self.assertGreaterEqual(len(presets), 4)
+        self.assertEqual(_guess_bw_gbs("NVIDIA GeForce RTX 4050 Laptop GPU"), (192.0, True))
+        self.assertEqual(_guess_bw_gbs("NVIDIA GeForce RTX 5090"), (1792.0, True))
+        self.assertEqual(_guess_bw_gbs("Apple M4 Max"), (546.0, True))
+        self.assertEqual(_guess_bw_gbs("AMD Radeon RX 7900 XTX"), (960.0, True))
+
+        # Feed fake answers: custom rig name, preset "2" (DDR5-4800 = 51.5 GB/s), custom GPU bw "320"
+        answers = iter(["My-Test-Rig", "2", "320", ""])
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "rig.json"
+            rig, saved_path = init_rig_interactive(
+                output_path=out_path,
+                input_fn=lambda _prompt: next(answers, ""),
+                output_fn=lambda _msg: None,
+            )
+            self.assertEqual(saved_path, out_path)
+            self.assertEqual(rig.name, "My-Test-Rig")
+            self.assertEqual(rig.host_ram.bw_gbs, 51.5)
+            reloaded = load_rig(out_path)
+            self.assertEqual(reloaded, rig)
+            discrete = [d for d in reloaded.devices if not (d.unified and d.backend == "Vulkan")]
+            if discrete:
+                self.assertEqual(discrete[0].bw_gbs, 320.0)
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent.parent)
+        ver = subprocess.run(
+            [sys.executable, "-m", "maxime", "--version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        self.assertIn("0.2.0", ver.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

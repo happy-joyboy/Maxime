@@ -1,4 +1,4 @@
-# Maxime `v0.1.0`
+# Maxime `v0.2.0`
 
 A minimal, stdlib-only Python 3.10+ estimator for **whether a local LLM fits on a rig, how much context it can hold, and how fast it can decode**.
 
@@ -14,7 +14,13 @@ Maxime computes a **bandwidth-roofline ceiling** from real GGUF tensor sizes and
 
 ## Quick Start
 
-Probe your current machine into an editable JSON file (review `bw_gbs` for exact accuracy):
+Run the interactive setup wizard once (probes RAM/GPUs, prompts for missing bandwidths, saves to `~/.config/maxime/rig.json`, and auto-loads on future runs):
+
+```bash
+python3 -m maxime --init-rig
+```
+
+Or probe directly into an editable JSON file:
 
 ```bash
 python3 -m maxime --probe-rig --json > my_rig.json
@@ -40,7 +46,8 @@ python3 -m maxime --rig my_rig.json --models examples/models.json --show-oom
 
 ## Key Flags
 
-- `--rig PATH` — Rig JSON profile (omit with `--probe-rig` to probe live).
+- `--init-rig [PATH]` — Interactive wizard saving a rig profile (default: `~/.config/maxime/rig.json`, auto-loaded if `--rig` / `--probe-rig` are omitted).
+- `--rig PATH` — Rig JSON profile (omit to use saved default or `--probe-rig`).
 - `--models PATH [PATH ...]` — One or more `.json` cards, `.gguf` files, or directories.
 - `--ctx INT` — Target context length (default `8192`).
 - `--kv SPEC` — KV cache quant: `f16`, `bf16`, `q8_0`, `q4_0`, or asymmetric `q8_0/q4_0` (default `q8_0/q8_0`).
@@ -77,11 +84,11 @@ register_arch("my_arch", calc_my_arch)
 - `solver.py` — Pure OS-free placement solver (`-sm layer` multi-GPU, unified memory, KV-first hybrid MoE) & roofline speed estimator (`D0 t/s` + `Ctx t/s`).
 - `gguf_card.py` — Stdlib GGUF v2/v3 header reader (offset-based untied/PLE/routed-expert byte extraction, per-layer `head_count_kv` arrays, `full_attention_interval`, `sliding_window_pattern`, `num_loops`).
 - `probe.py` — Cross-platform hardware prober (Linux `nvidia-smi` + `amdgpu` sysfs + `/proc/meminfo`, macOS `sysctl` + Metal wired cap, basic Windows fallback).
-- `cli.py` — Thin `argparse` CLI (`--version`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`).
+- `gpu_specs.json` — Community-editable GPU bandwidth lookup table & host RAM DDR presets.
+- `cli.py` — Thin `argparse` CLI (`--version`, `--init-rig`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`).
 
-## Roadmap (`v0.2+`)
+## Roadmap (`v0.3+`)
 
-- **v0.2** — Interactive `--init-rig` wizard prompting for missing GPU/RAM `bw_gbs` + editable external `gpu_specs.json`.
 - **v0.3** — Live Hugging Face search & remote GGUF header reader (`hf.py`: `/api/models?filter=gguf` + HTTP `Range` header reads + local JSON cache).
 - **v0.4** — Interactive TUI browser backed by `maxime` + `hf.py`.
 

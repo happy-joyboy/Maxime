@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 from . import __version__
 from .gguf_card import card_from_gguf
-from .probe import probe_rig_with_notes
+from .probe import DEFAULT_RIG_PATH, init_rig_interactive, probe_rig_with_notes
 from .schema import FitReport, ModelCard, Rig, load_cards, load_rig
 from .solver import evaluate_model
 
@@ -21,6 +22,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--rig", help="Path to rig JSON file.")
     p.add_argument("--probe-rig", action="store_true", help="Probe the current machine's RAM/GPUs.")
+    p.add_argument(
+        "--init-rig",
+        nargs="?",
+        const="__DEFAULT__",
+        metavar="PATH",
+        help=f"Interactively probe hardware, prompt for bandwidths, and save rig JSON (default: {DEFAULT_RIG_PATH}).",
+    )
     p.add_argument("--models", nargs="+", help="Path(s) to model card JSON file(s), GGUF(s), or director(ies).")
     p.add_argument("--from-gguf", help="Read a single GGUF file header directly.")
     p.add_argument("--ctx", type=int, default=8192, help="Target context length (default: 8192).")
@@ -79,12 +87,28 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     probe_notes: list[str] = []
 
+    if args.init_rig is not None:
+        out_path = None if args.init_rig == "__DEFAULT__" else Path(args.init_rig)
+        rig, saved_path = init_rig_interactive(output_path=out_path)
+        print(f"\nSaved rig profile to: {saved_path}")
+        print(f"Try: python3 -m maxime --rig {saved_path} --models <model.gguf> --ctx 16384 --kv q8_0/q4_0")
+        return 0
+
     if args.rig:
         rig = load_rig(args.rig)
     elif args.probe_rig:
         rig, probe_notes = probe_rig_with_notes()
+    elif DEFAULT_RIG_PATH.is_file():
+        print(
+            f"Using saved rig: {DEFAULT_RIG_PATH} (pass --rig or --probe-rig to override)",
+            file=sys.stderr,
+        )
+        rig = load_rig(DEFAULT_RIG_PATH)
     else:
-        print("Error: specify --rig <path> or --probe-rig", file=sys.stderr)
+        print(
+            "Error: no saved rig found. Run 'python3 -m maxime --init-rig' or pass --rig <path> / --probe-rig",
+            file=sys.stderr,
+        )
         return 2
 
     cards: list[ModelCard] = []
