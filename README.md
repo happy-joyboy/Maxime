@@ -81,6 +81,57 @@ For gated repos (Llama, Gemma), set the `HF_TOKEN` environment variable.
 
 ---
 
+## For AI Agents (Non-Interactive & JSON Workflow)
+
+An AI assistant (Claude Code, Codex, Cursor, Antigravity, etc.) can **cruise Maxime end-to-end without interactive prompts** — probe hardware, ask the user (or look up) missing bandwidths, search Hugging Face, inspect remote GGUF headers (zero weight download), scan local folders, parse `--json` output, and return exact copy-paste commands (or launch `--tui` in a visible terminal for the user).
+
+1. **Probe hardware (non-interactive):**
+   ```bash
+   mkdir -p ~/.config/maxime
+   python3 -m maxime --probe-rig --json > ~/.config/maxime/rig.json
+   ```
+   Clean `Rig` JSON prints to `stdout`; warnings/notes print to `stderr`.
+
+2. **Verify or fill missing bandwidths:**
+   Read the `stderr` notes. If GPU or RAM bandwidth was guessed (common on AMD/Windows or unlisted GPUs), **ask the user** for their GPU model + RAM DDR speed/channel count (or look up TechPowerUp GPU memory bandwidth and dual-channel DDR bandwidth) and update `bw_gbs` in `rig.json`:
+   ```json
+   {
+     "name": "My-Rig",
+     "host_ram": { "total_gib": 32.0, "usable_gib": 28.0, "bw_gbs": 38.4, "os_reserve_gib": 2.0, "efficiency": 0.80 },
+     "devices": [
+       { "name": "AMD RX 7800 XT", "backend": "ROCm/Vulkan", "total_gib": 16.0, "usable_gib": 15.5, "bw_gbs": 624.0, "unified": false, "pcie_bw_gbs": 24.0 }
+     ]
+   }
+   ```
+
+3. **Search Hugging Face, inspect remote quants, or scan local models:**
+   ```bash
+   # Search HF for GGUF repos (no rig required)
+   python3 -m maxime --search "<query>" --sort downloads --limit 10 --json
+
+   # Inspect every quant in a repo (zero weight download via HTTP Range)
+   python3 -m maxime --rig ~/.config/maxime/rig.json --hf <owner/repo> --ctx 16384 --kv q8_0/q4_0 --show-oom --json
+
+   # Recursively scan a local models folder into the persistent catalog
+   python3 -m maxime --scan-models /path/to/models --json
+
+   # Evaluate the saved local catalog
+   python3 -m maxime --rig ~/.config/maxime/rig.json --catalog ~/.config/maxime/models.json --ctx 16384 --kv q8_0/q4_0 --json
+   ```
+
+4. **Interpret `--json` output (`reports[]`):**
+   - `tier`: `ZERO_OFFLOAD` (100% VRAM), `SAFE_HYBRID` (GPU + RAM offload within budget), `SWAP_OOM` (exceeds RAM or `--max-ram-spill` — suggest a smaller quant or lower `--ctx`).
+   - `est_tps_d0` / `est_tps`: estimated decode tok/s at empty context vs `ctx_target`.
+   - `max_ctx_zero_offload` / `max_ctx_hybrid`: max context before spilling to RAM / before OOM.
+   - `ram_spill_gib`, `vram_headroom_gib`, `ram_headroom_gib`, `bottleneck`, and `warnings` (always surface `<1.5 GB/tok` dispatch-bound warnings to the user).
+
+5. **Exit codes & agent tips:**
+   - `0` = success, `2` = bad args, missing file/rig, or missing optional `textual`.
+   - Never run `--init-rig` or `--tui` inside a non-interactive shell; give the user `maxime --tui` (or `python3 -m maxime --tui`) as a copy-paste command if they want the interactive UI.
+   - Pass `--debug` to stream HF API calls, HTTP `Range` offsets, and timings to `stderr` when troubleshooting.
+
+---
+
 ## AMD, Apple Silicon & Windows Support
 
 The solver math is **100% vendor-agnostic** — bandwidth physics (`bytes / (GB/s × eff)`) works identically on **CUDA, ROCm, Vulkan, and Metal**.
