@@ -1,4 +1,4 @@
-# Maxime `v0.3.0`
+# Maxime `v0.4.0`
 
 A minimal, stdlib-only Python 3.10+ estimator for **whether a local LLM fits on a rig, how much context it can hold, and how fast it can decode**.
 
@@ -46,6 +46,13 @@ python3 -m maxime --hf bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --ctx 16384 --kv
 python3 -m maxime --hf bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --quant-filter IQ4_XS
 ```
 
+Launch the interactive mouse + keyboard TUI (optional dependency: `textual`):
+
+```bash
+uv pip install textual        # or: pip install textual
+python3 -m maxime --tui
+```
+
 For gated repos (Llama, Gemma), set the `HF_TOKEN` environment variable.
 
 Show models gated as `SWAP_OOM` (hidden by default):
@@ -67,6 +74,7 @@ python3 -m maxime --rig my_rig.json --models examples/models.json --show-oom
 - `--hf REPO_ID` — Zero-download Hugging Face evaluation via HTTP `Range` GGUF headers (falls back to `config.json` with `--hf-quant`).
 - `--quant-filter SUBSTR` — Filter `--hf` quants by substring (e.g. `IQ4_XS`, `Q4_K_M`).
 - `--search QUERY` — Live Hugging Face Hub GGUF repo search (with `--sort`, `--limit`, `--author`).
+- `--tui` — Launch the interactive Textual TUI (requires optional `textual`; core stays 100% stdlib-only).
 - `--json` — Emit structured JSON output.
 
 ## Example Rig Profiles (`examples/`)
@@ -99,11 +107,16 @@ register_arch("my_arch", calc_my_arch)
 - `probe.py` — Cross-platform hardware prober (Linux `nvidia-smi` + `amdgpu` sysfs + `/proc/meminfo`, macOS `sysctl` + Metal wired cap, basic Windows fallback).
 - `gpu_specs.json` — Community-editable GPU bandwidth lookup table & host RAM DDR presets.
 - `hf.py` — Zero-download Hugging Face Hub client (search, multi-shard grouping, `HTTPRangeReader`, `config.json` fallback, ETag-keyed cache).
-- `cli.py` — Thin `argparse` CLI (`--version`, `--init-rig`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`, `--search`, `--hf`).
+- `tui.py` — Optional mouse-first Textual TUI (15 models/page, sidebar VRAM/RAM bars, live HF search, quant drill-down, responsive `<100`-col layout).
+- `cli.py` — Thin `argparse` CLI (`--version`, `--init-rig`, `--probe-rig`, `--rig`, `--models`, `--from-gguf`, `--search`, `--hf`, `--tui`).
 
-## Roadmap (`v0.4+`)
+## Roadmap (`v0.5+`)
 
-- **v0.4** — Interactive TUI browser backed by `maxime` + `hf.py`.
+- **v0.5** — Self-calibration (`--calibrate`) from `llama-bench -o json` or external benchmark/YAML workflows (e.g., `Rei0finer`'s `llama-swap.yaml` + `scorecard_latest.json`) to tune `efficiency` / `bw_gbs` in `rig.json` without coupling Maxime to any specific harness.
+
+## Feature Requests (On Demand)
+
+- **Anonymous community calibration export/import (`--export-calibration`):** Intentionally deferred to avoid unnecessary bloat and redundancy. No phone-home telemetry will ever be added; if users ask for a shareable anonymized benchmark format (for GitHub PRs into `gpu_specs.json`), it will be added then.
 
 ## Tests
 

@@ -654,7 +654,7 @@ class TestMaximeUnits(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertIn("0.3.0", ver.stdout)
+        self.assertIn("0.4.0", ver.stdout)
 
     def test_tinkerman_fuzz_regressions(self) -> None:
         import math

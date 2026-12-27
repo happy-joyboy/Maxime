@@ -46,6 +46,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slots", type=int, default=1, help="Concurrent KV cache slots (default: 1).")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     p.add_argument("--show-oom", action="store_true", help="Include SWAP_OOM rows in table output.")
+    p.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch the interactive Textual TUI (optional dependency: 'textual').",
+    )
     return p
 
 
@@ -146,6 +151,18 @@ def _run(argv: list[str] | None = None) -> int:
         cards.append(card_from_gguf(args.from_gguf))
     if args.hf:
         cards.extend(cards_from_hf(args.hf, quant_filter=args.quant_filter, quant_fallback=args.hf_quant))
+
+    if args.tui:
+        try:
+            from .tui import run_tui
+        except ImportError:
+            print(
+                "Error: --tui requires the optional 'textual' package.\n"
+                "Install it with: uv pip install textual   (or: pip install textual)",
+                file=sys.stderr,
+            )
+            return 2
+        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv)
 
     if not cards:
         if args.as_json:
