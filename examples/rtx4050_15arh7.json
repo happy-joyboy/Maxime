@@ -16,7 +16,7 @@
       "bw_gbs": 192.0,
       "unified": false,
       "pcie_bw_gbs": 10.5,
-      "reserved_gib": 0.0,
+      "reserved_gib": 0.25,
       "efficiency": 0.90
     }
   ]
