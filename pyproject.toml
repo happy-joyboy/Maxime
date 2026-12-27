@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maxime"
+version = "0.4.0"
+description = "Minimal, stdlib-only hardware-aware LLM fit and bandwidth-roofline estimator."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["textual"]
+
+[project.scripts]
+maxime = "maxime.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["maxime*"]
+
+[tool.setuptools.package-data]
+maxime = ["gpu_specs.json"]
