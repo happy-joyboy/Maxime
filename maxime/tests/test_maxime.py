@@ -378,6 +378,23 @@ class TestMaximeUnits(unittest.TestCase):
             self.assertEqual(ac.n_heads_kv, 8)
             self.assertIsNone(ac.head_dim_v)
 
+            generic_path = Path(tmp) / "Qwensploit-V2-4B.gguf"
+            _build_synthetic_gguf(
+                generic_path,
+                arch="llama",
+                name="Model",
+                kvs={
+                    "llama.block_count": (4, 32),
+                    "llama.attention.head_count": (4, 32),
+                    "llama.attention.head_count_kv": (4, 8),
+                    "llama.embedding_length": (4, 2560),
+                    "llama.context_length": (4, 32768),
+                },
+                tensors=[("token_embd.weight", [32000, 2560])],
+            )
+            gc = card_from_gguf(generic_path)
+            self.assertEqual(gc.name, "Qwensploit-V2-4B")
+
     def test_rig_json_roundtrip(self) -> None:
         orig = load_rig(EXAMPLES_DIR / "rtx4050_15arh7.json")
         rebuilt = Rig.from_dict(json.loads(json.dumps(orig.to_dict())))

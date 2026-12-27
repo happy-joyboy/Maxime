@@ -28,6 +28,7 @@ _SKIP_ARRAY_LIMIT = 1024
 _MAX_STR_BYTES = 16 * 1024 * 1024
 _MAX_ARRAY_DEPTH = 8
 _MAX_TENSOR_DIMS = 16
+_GENERIC_NAMES = {"model", "gguf", "weights", "llm", "unknown", "untitled"}
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -221,7 +222,11 @@ def card_from_stream(
 
     raw_arch = str(meta.get("general.architecture", "dense"))
     raw_name = str(meta.get("general.name", name))
-    display_name = name if (not raw_name or _is_hex_hash(raw_name)) else raw_name
+    display_name = (
+        name
+        if (not raw_name or _is_hex_hash(raw_name) or raw_name.strip().lower() in _GENERIC_NAMES)
+        else raw_name
+    )
 
     def _get(suffix: str, default: Any = 0) -> Any:
         return meta.get(f"{raw_arch}.{suffix}", default)
