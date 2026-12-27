@@ -1110,6 +1110,28 @@ class TestMaximeUnits(unittest.TestCase):
         rep_pcie5 = evaluate_model(rig_pcie5, card, ctx_target=32768, kv_quant="q8_0/q4_0", moe_mode="dynamic_cache")
         self.assertEqual(rep_pcie5.moe_cache_cpu_share, 0.0)
 
+        # Non-finite moe_cpu_share (NaN) falls back safely to auto cpu_share.
+        rep_nan = evaluate_model(
+            rig_ddr5, card, ctx_target=32768, kv_quant="q8_0/q4_0",
+            moe_mode="dynamic_cache", moe_cpu_share=float("nan"),
+        )
+        self.assertEqual(rep_nan.moe_cache_cpu_share, 0.90)
+
+        # Numeric GGUF file_type "30" (IQ4_XS) triggers LUT dequant hint.
+        iq_num = ModelCard(
+            name="IQ-Numeric",
+            arch="dense",
+            file_size_bytes=int(2.2 * GIB),
+            total_params=4_000_000_000,
+            n_layers=32,
+            n_heads_kv=4,
+            head_dim_k=128,
+            max_ctx=32768,
+            quant="30",
+        )
+        rep_iq = evaluate_model(rig_ddr5, iq_num, ctx_target=8192, kv_quant="q8_0/q4_0")
+        self.assertTrue(any("LUT quant" in h for h in rep_iq.hints))
+
         # Low token-slot count (< 1.5) triggers warning.
         big_exp = ModelCard(
             name="MoE-BigExp",
@@ -1168,8 +1190,8 @@ class TestMaximeUnits(unittest.TestCase):
         self.assertLess(rep.est_tps_d0, pure_bw_est)
         self.assertTrue(any("ngram-mod is viable" in h for h in rep.hints))
 
-        # Tight RAM (<4 GiB) on hybrid + tight VRAM (<0.25 GiB)
-        tight_card = ModelCard(
+        # Tight RAM (<4 GiB) on SAFE_HYBRID must warn Tight host RAM, NOT Tight VRAM headroom.
+        tight_hyb = ModelCard(
             name="TightHybrid",
             arch="dense",
             file_size_bytes=int(15.0 * GIB),
@@ -1180,9 +1202,26 @@ class TestMaximeUnits(unittest.TestCase):
             max_ctx=32768,
             quant="Q4_K_M",
         )
-        rep_tight = evaluate_model(rig, tight_card, ctx_target=8192, kv_quant="q8_0/q4_0")
-        self.assertTrue(any("Tight host RAM" in w for w in rep_tight.warnings))
-        self.assertTrue(any("Tight VRAM headroom" in w for w in rep_tight.warnings))
+        rep_tight_hyb = evaluate_model(rig, tight_hyb, ctx_target=8192, kv_quant="q8_0/q4_0")
+        self.assertEqual(rep_tight_hyb.tier, "SAFE_HYBRID")
+        self.assertTrue(any("Tight host RAM" in w for w in rep_tight_hyb.warnings))
+        self.assertFalse(any("Tight VRAM headroom" in w for w in rep_tight_hyb.warnings))
+
+        # Tight VRAM (<0.25 GiB) on ZERO_OFFLOAD must warn Tight VRAM headroom.
+        tight_zero = ModelCard(
+            name="TightZero",
+            arch="dense",
+            file_size_bytes=int(4.8 * GIB),
+            total_params=7_000_000_000,
+            n_layers=28,
+            n_heads_kv=4,
+            head_dim_k=128,
+            max_ctx=32768,
+            quant="Q4_K_M",
+        )
+        rep_tight_zero = evaluate_model(rig, tight_zero, ctx_target=8192, kv_quant="q8_0/q4_0")
+        self.assertEqual(rep_tight_zero.tier, "ZERO_OFFLOAD")
+        self.assertTrue(any("Tight VRAM headroom" in w for w in rep_tight_zero.warnings))
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import tempfile
 from maxime import Device, GB, HostRAM, ModelCard, Rig, card_from_gguf, evaluate_model
 
 ARCHS = ["dense", "moe", "swa", "hybrid_linear", "mla", "looped", "unknown_future_arch"]
-KV_SPECS = ["f16", "bf16", "q8_0", "q4_0", "q8_0/q4_0", "q8_0/q8_0"]
+KV_SPECS = ["f16", "bf16", "q8_0", "f8_e4m3", "f8_e4m3/q4_0", "q5_0", "q5_1", "q4_0", "q8_0/q4_0", "q8_0/q8_0"]
 VALID_TIERS = {"ZERO_OFFLOAD", "SAFE_HYBRID", "SWAP_OOM"}
 
 
@@ -93,8 +93,20 @@ def fuzz_solver(runs: int, rng: random.Random) -> list[str]:
         spill = rng.choice([None, -1.0, 0.0, 4.0, float("nan"), float("inf")])
         slots = rng.choice([-3, 0, 1, 4, 100])
         inc_mm = rng.choice([True, False])
+        moe_mode = rng.choice(["static", "dynamic_cache"])
+        moe_cpu_share = rng.choice([None, -1.0, 0.0, 0.5, 0.9, 1.5, float("nan"), float("inf")])
         try:
-            r = evaluate_model(rig, card, ctx_target=ctx, kv_quant=kv, include_mmproj=inc_mm, max_ram_spill_gib=spill, concurrent_slots=slots)
+            r = evaluate_model(
+                rig,
+                card,
+                ctx_target=ctx,
+                kv_quant=kv,
+                include_mmproj=inc_mm,
+                max_ram_spill_gib=spill,
+                concurrent_slots=slots,
+                moe_mode=moe_mode,
+                moe_cpu_share=moe_cpu_share,
+            )
             assert r.tier in VALID_TIERS, f"bad tier {r.tier}"
             assert r.weights_gib >= 0.0, f"negative weights_gib {r.weights_gib}"
             assert r.kv_gib >= 0.0, f"negative kv_gib {r.kv_gib}"
@@ -102,6 +114,14 @@ def fuzz_solver(runs: int, rng: random.Random) -> list[str]:
             assert r.ctx_target >= 0, f"negative ctx_target {r.ctx_target}"
             assert math.isfinite(r.est_tps) and r.est_tps >= 0.0, f"bad est_tps {r.est_tps}"
             assert math.isfinite(r.est_tps_d0) and r.est_tps_d0 >= 0.0, f"bad est_tps_d0 {r.est_tps_d0}"
+            if r.moe_cache_est_tps is not None:
+                assert math.isfinite(r.moe_cache_est_tps) and r.moe_cache_est_tps >= 0.0, (
+                    f"bad moe_cache_est_tps {r.moe_cache_est_tps}"
+                )
+            if r.moe_cache_cpu_share is not None:
+                assert math.isfinite(r.moe_cache_cpu_share) and 0.0 <= r.moe_cache_cpu_share <= 1.0, (
+                    f"bad moe_cache_cpu_share {r.moe_cache_cpu_share}"
+                )
             if r.tier == "SWAP_OOM":
                 assert not r.runnable and r.est_tps == 0.0, f"SWAP_OOM runnable={r.runnable} est_tps={r.est_tps}"
             assert r.max_ctx_hybrid >= r.max_ctx_zero_offload >= 0, (

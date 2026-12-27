@@ -10,6 +10,8 @@ from .architectures import ArchMetrics, calc_arch_metrics
 from .schema import GB, GIB, KIB, KV_BYTES, MIB, FitReport, ModelCard, Rig, sanity_check_card
 
 _EPS = 1e-6
+# Standard ggml general.file_type integers for IQ1/IQ2/IQ3/IQ4 LUT quants.
+_GGUF_IQ_FILE_TYPES = {"20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31"}
 
 
 @dataclass
@@ -391,7 +393,7 @@ def _estimate_moe_cache_roofline(
     min_pcie = max(1.0, min(_clean_bw(d.pcie_bw_gbs, default=16.0) for d in discrete_devs))
     pcie_bw_eff = min_pcie * 0.80
 
-    if moe_cpu_share is None:
+    if moe_cpu_share is None or not math.isfinite(float(moe_cpu_share)):
         cpu_share = 0.90 if ram_bw_eff > pcie_bw_eff else 0.0
     else:
         cpu_share = min(1.0, max(0.0, float(moe_cpu_share)))
@@ -416,7 +418,7 @@ def _estimate_moe_cache_roofline(
     t_gpu_ctx = ((non_exp_active + gpu_exp + gpu_kv_bytes + state_rw_bytes) / GB) / gpu_bw_eff
     t_cpu = ((cpu_exp / GB) / ram_bw_eff) if ram_bw_eff > 0 else 0.0
     t_pcie = ((pcie_exp / GB) / pcie_bw_eff) if pcie_bw_eff > 0 else 0.0
-    t_sync_s = 2.0 * 0.00012  # In-graph CUDA lookup collapses per-layer graph splits.
+    t_sync_s = 0.0024  # Host/device dynamic cache dispatch sync floor (matches calibrated telemetry).
     t_launch_s = max(0, card.n_layers) * 0.000035
 
     step_d0 = t_gpu_d0 + t_cpu + t_pcie + t_sync_s + t_launch_s
@@ -481,12 +483,13 @@ def evaluate_model(
             f"Tight host RAM ({placement.ram_headroom_gib:.2f} GiB < 4.0 GiB headroom): "
             "llama.cpp --moe-cache-fit may silently fall back to NVMe (-lm dio); pass -nr -lm none --cache-ram 0."
         )
-    if placement.runnable and has_discrete and placement.vram_headroom_gib < 0.25:
+    if placement.runnable and placement.tier == "ZERO_OFFLOAD" and has_discrete and placement.vram_headroom_gib < 0.25:
         warns.append(
             f"Tight VRAM headroom ({placement.vram_headroom_gib:.2f} GiB < 0.25 GiB): "
             "large -ub prefill spikes may OOM; lower -c or use -ctv q4_0."
         )
-    if card.quant.upper().startswith(("IQ", "UD-IQ")):
+    q_up = card.quant.upper()
+    if q_up.startswith(("IQ", "UD-IQ")) or q_up in _GGUF_IQ_FILE_TYPES:
         hints.append(f"LUT quant ({card.quant}): expect ~5-10% CUDA dequantization overhead.")
     if placement.runnable:
         if is_moe and placement.ram_spill_gib > _EPS:

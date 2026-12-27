@@ -43,7 +43,7 @@ from .solver import evaluate_model
 
 MIN_PAGE_SIZE = 15
 _CTX_OPTIONS = [(f"{c // 1024}K", c) for c in (4096, 8192, 16384, 32768, 65536, 131072, 256000, 512000)] + [("1M", 1048576)]
-_KV_OPTIONS = [("q8/q4", "q8_0/q4_0"), ("q8/q8", "q8_0/q8_0"), ("f16", "f16")]
+_KV_OPTIONS = [("q8/q4", "q8_0/q4_0"), ("q8/q8", "q8_0/q8_0"), ("f8", "f8_e4m3"), ("f16", "f16")]
 _TIER_OPTIONS = [("All", "all"), ("Zero", "zero"), ("Run", "runnable")]
 _SORT_OPTIONS = [
     ("Fit", "fit"),
@@ -533,6 +533,11 @@ def _format_report_detail(rig: Rig, r: FitReport, card: ModelCard | None = None)
         lines.append("[bold yellow]WARNINGS[/bold yellow]")
         for w in r.warnings:
             lines.append(f"  [yellow]![/yellow] {w}")
+    if r.hints:
+        lines.append("")
+        lines.append("[bold cyan]HINTS[/bold cyan]")
+        for h in r.hints:
+            lines.append(f"  [cyan]~[/cyan] {h}")
     return "\n".join(lines)
 
 
