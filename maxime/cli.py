@@ -65,6 +65,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-mmproj", action="store_true", help="Include vision projector bytes.")
     p.add_argument("--max-ram-spill", type=float, default=None, help="Maximum allowed host RAM spill in GiB.")
     p.add_argument("--slots", type=int, default=1, help="Concurrent KV cache slots (default: 1).")
+    p.add_argument(
+        "--moe-mode",
+        choices=("static", "dynamic_cache"),
+        default="static",
+        help="MoE offload estimate mode: 'static' (--n-cpu-moe) or 'dynamic_cache' (--moe-cache-mib).",
+    )
+    p.add_argument(
+        "--moe-cpu-share",
+        type=float,
+        default=None,
+        help="Override CPU miss share (0.0-1.0) for dynamic_cache mode (default: auto from RAM vs PCIe BW).",
+    )
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     p.add_argument("--show-oom", action="store_true", help="Include SWAP_OOM rows in table output.")
     p.add_argument(
@@ -117,6 +129,8 @@ def _format_table(rig: Rig, reports: list[FitReport], show_oom: bool) -> str:
         )
         for w in r.warnings:
             lines.append(f"    ! {w}")
+        for h in r.hints:
+            lines.append(f"    ~ {h}")
     if hidden > 0:
         lines.append(f"\n({hidden} model(s) gated as SWAP_OOM; pass --show-oom to inspect)")
     return "\n".join(lines)
@@ -260,6 +274,8 @@ def _run(argv: list[str] | None = None) -> int:
             include_mmproj=args.include_mmproj,
             max_ram_spill_gib=args.max_ram_spill,
             concurrent_slots=args.slots,
+            moe_mode=args.moe_mode,
+            moe_cpu_share=args.moe_cpu_share,
         )
         for card in cards
     ]

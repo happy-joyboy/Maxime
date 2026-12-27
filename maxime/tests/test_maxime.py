@@ -1042,6 +1042,148 @@ class TestMaximeUnits(unittest.TestCase):
             self.assertIn("Saved catalog:", buf.getvalue())
             self.assertEqual(len(load_cards(cli_cat)), 2)
 
+    def test_v050_new_kv_quant_types(self) -> None:
+        self.assertEqual(KV_BYTES["f8_e4m3"], 1.0)
+        self.assertAlmostEqual(KV_BYTES["q5_0"], 22 / 32)
+        self.assertAlmostEqual(KV_BYTES["q5_1"], 24 / 32)
+        self.assertEqual(parse_kv_quant("f8_e4m3/q4_0"), (1.0, 0.5625))
+        self.assertEqual(parse_kv_quant("q5_1/q5_0"), (0.75, 0.6875))
+
+    def test_v050_dynamic_moe_cache_and_auto_cpu_share(self) -> None:
+        rig_ddr5 = Rig(
+            name="DDR5-PCIe4x8",
+            host_ram=HostRAM(total_gib=16.0, usable_gib=14.0, bw_gbs=51.5, efficiency=0.95),
+            devices=[
+                Device(
+                    name="dGPU",
+                    backend="CUDA",
+                    total_gib=6.0,
+                    usable_gib=5.75,
+                    bw_gbs=192.0,
+                    pcie_bw_gbs=15.75,
+                    reserved_gib=0.25,
+                    efficiency=0.90,
+                )
+            ],
+        )
+        card = ModelCard(
+            name="MoE-35B-A3B",
+            arch="moe",
+            file_size_bytes=int(12.0 * GIB),
+            total_params=35_000_000_000,
+            active_params=3_000_000_000,
+            n_layers=40,
+            n_heads_kv=2,
+            head_dim_k=128,
+            max_ctx=131072,
+            quant="UD-IQ3_XXS",
+            n_experts=256,
+            n_experts_used=8,
+            routed_expert_bytes=int(10.1 * GIB),
+        )
+        rep_static = evaluate_model(rig_ddr5, card, ctx_target=32768, kv_quant="q8_0/q4_0", moe_mode="static")
+        rep_dyn = evaluate_model(rig_ddr5, card, ctx_target=32768, kv_quant="q8_0/q4_0", moe_mode="dynamic_cache")
+        self.assertIsNotNone(rep_static.moe_cache_est_tps_d0)
+        self.assertGreater(rep_dyn.est_tps_d0, rep_static.est_tps_d0)
+        # RAM eff (48.9) > PCIe eff (12.6) -> auto cpu_share = 0.90
+        self.assertEqual(rep_dyn.moe_cache_cpu_share, 0.90)
+        self.assertTrue(any("IQ" in h for h in rep_dyn.hints))
+        self.assertTrue(any("embedded MTP" in h for h in rep_dyn.hints))
+
+        # When PCIe eff (51.2 GB/s) >= RAM eff (24 GB/s), auto cpu_share = 0.0
+        rig_pcie5 = Rig(
+            name="DDR4-PCIe5x16",
+            host_ram=HostRAM(total_gib=32.0, usable_gib=28.0, bw_gbs=30.0, efficiency=0.80),
+            devices=[
+                Device(
+                    name="dGPU",
+                    backend="CUDA",
+                    total_gib=6.0,
+                    usable_gib=5.75,
+                    bw_gbs=192.0,
+                    pcie_bw_gbs=64.0,
+                    reserved_gib=0.25,
+                    efficiency=0.90,
+                )
+            ],
+        )
+        rep_pcie5 = evaluate_model(rig_pcie5, card, ctx_target=32768, kv_quant="q8_0/q4_0", moe_mode="dynamic_cache")
+        self.assertEqual(rep_pcie5.moe_cache_cpu_share, 0.0)
+
+        # Low token-slot count (< 1.5) triggers warning.
+        big_exp = ModelCard(
+            name="MoE-BigExp",
+            arch="moe",
+            file_size_bytes=int(12.0 * GIB),
+            total_params=20_000_000_000,
+            active_params=3_600_000_000,
+            n_layers=24,
+            n_heads_kv=8,
+            head_dim_k=128,
+            max_ctx=65536,
+            quant="MXFP4",
+            n_experts=32,
+            n_experts_used=8,
+            routed_expert_bytes=int(10.0 * GIB),
+        )
+        rep_big = evaluate_model(rig_ddr5, big_exp, ctx_target=4096, kv_quant="f16/f16", moe_mode="dynamic_cache")
+        self.assertIsNotNone(rep_big.moe_cache_tok_slots)
+        self.assertLess(rep_big.moe_cache_tok_slots, 1.5)
+        self.assertTrue(any("token-slots" in w for w in rep_big.warnings))
+
+    def test_v050_launch_floor_and_guardrails(self) -> None:
+        rig = Rig(
+            name="SmallGPU",
+            host_ram=HostRAM(total_gib=16.0, usable_gib=13.0, bw_gbs=50.0, efficiency=0.9),
+            devices=[
+                Device(
+                    name="dGPU",
+                    backend="CUDA",
+                    total_gib=6.0,
+                    usable_gib=5.75,
+                    bw_gbs=192.0,
+                    pcie_bw_gbs=16.0,
+                    reserved_gib=0.25,
+                    efficiency=0.90,
+                )
+            ],
+        )
+        tiny_moe = ModelCard(
+            name="TinyMoE",
+            arch="moe",
+            file_size_bytes=int(2.0 * GIB),
+            total_params=4_000_000_000,
+            active_params=500_000_000,
+            n_layers=40,
+            n_heads_kv=4,
+            head_dim_k=128,
+            max_ctx=65536,
+            quant="Q4_K_M",
+            n_experts=64,
+            n_experts_used=4,
+            routed_expert_bytes=int(1.2 * GIB),
+        )
+        rep = evaluate_model(rig, tiny_moe, ctx_target=8192, kv_quant="q8_0/q8_0")
+        pure_bw_est = (rep.theo_tps_d0 * 0.90)
+        self.assertLess(rep.est_tps_d0, pure_bw_est)
+        self.assertTrue(any("ngram-mod is viable" in h for h in rep.hints))
+
+        # Tight RAM (<4 GiB) on hybrid + tight VRAM (<0.25 GiB)
+        tight_card = ModelCard(
+            name="TightHybrid",
+            arch="dense",
+            file_size_bytes=int(15.0 * GIB),
+            total_params=20_000_000_000,
+            n_layers=32,
+            n_heads_kv=8,
+            head_dim_k=128,
+            max_ctx=32768,
+            quant="Q4_K_M",
+        )
+        rep_tight = evaluate_model(rig, tight_card, ctx_target=8192, kv_quant="q8_0/q4_0")
+        self.assertTrue(any("Tight host RAM" in w for w in rep_tight.warnings))
+        self.assertTrue(any("Tight VRAM headroom" in w for w in rep_tight.warnings))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 import json
 import os
 from pathlib import Path
@@ -31,11 +31,14 @@ _IGNORE_DIR_JSON = {
     "chat_template.json",
 }
 
-# Exact ggml bytes per element: q8_0 = 34B / 32, q4_0 = 18B / 32.
+# Exact ggml bytes per element: q8_0 = 34B / 32, q5_1 = 24B / 32, q5_0 = 22B / 32, q4_0 = 18B / 32.
 KV_BYTES: dict[str, float] = {
     "f16": 2.0,
     "bf16": 2.0,
     "q8_0": 1.0625,
+    "f8_e4m3": 1.0,
+    "q5_1": 0.75,
+    "q5_0": 0.6875,
     "q4_0": 0.5625,
 }
 
@@ -144,6 +147,13 @@ class FitReport:
     warnings: list[str]
     theo_tps_d0: float = 0.0
     est_tps_d0: float = 0.0
+    moe_mode: str = "static"
+    moe_cache_est_tps_d0: float | None = None
+    moe_cache_est_tps: float | None = None
+    moe_cache_hit_pct: float | None = None
+    moe_cache_cpu_share: float | None = None
+    moe_cache_tok_slots: float | None = None
+    hints: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

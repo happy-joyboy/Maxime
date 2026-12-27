@@ -300,10 +300,15 @@ def _estimate_roofline(rig: Rig, card: ModelCard, p: _Placement) -> tuple[float,
         offloaded_layers = max(1, round(max(1, card.n_layers) * (1.0 - routed_gpu_frac)))
         transfer_s += offloaded_layers * 2 * 0.00012
 
+    # Per-layer kernel launch floor (applied only when there is actual compute/traffic; theo remains pure BW).
+    base_est_d0 = gpu_t_est_d0 + cpu_t_est_d0 + transfer_s
+    base_est = gpu_t_est + cpu_t_est + transfer_s
+    t_launch_s = (max(0, card.n_layers) * (0.000035 if is_moe else 0.000015)) if base_est > 0 else 0.0
+
     step_s_theo_d0 = gpu_t_theo_d0 + cpu_t_theo_d0 + transfer_s
-    step_s_est_d0 = gpu_t_est_d0 + cpu_t_est_d0 + transfer_s
+    step_s_est_d0 = base_est_d0 + (t_launch_s if base_est_d0 > 0 else 0.0)
     step_s_theo = gpu_t_theo + cpu_t_theo + transfer_s
-    step_s_est = gpu_t_est + cpu_t_est + transfer_s
+    step_s_est = base_est + t_launch_s
     if step_s_est <= 0:
         return 0.0, 0.0, 0.0, 0.0, p.bottleneck
 
@@ -345,6 +350,86 @@ def _max_ctx_for_tiers(
     return lo
 
 
+def _estimate_moe_cache_roofline(
+    rig: Rig,
+    card: ModelCard,
+    p: _Placement,
+    moe_cpu_share: float | None = None,
+) -> dict[str, float] | None:
+    """Estimate dynamic per-expert VRAM cache decode speed on hybrid discrete+RAM MoE rigs."""
+    is_moe = (card.active_params is not None and card.active_params < card.total_params) or card.n_experts > 0
+    if not (
+        p.runnable
+        and is_moe
+        and card.routed_expert_bytes > 0
+        and card.n_experts > 0
+        and card.n_experts_used > 0
+        and p.ram_spill_gib > _EPS
+    ):
+        return None
+    discrete_devs = [d for d in rig.devices if not d.unified]
+    if not discrete_devs:
+        return None
+
+    gpu_w_bytes = sum(dw for d, dw in zip(rig.devices, p.raw_weights_gib) if not d.unified) * GIB
+    loops = max(1, card.num_loops)
+    shared_w_bytes = max(0.0, card.file_size_bytes - card.routed_expert_bytes - card.unstreamed_bytes)
+    routed_total = float(card.routed_expert_bytes)
+    cache_bytes = max(0.0, gpu_w_bytes - (shared_w_bytes + card.unstreamed_bytes))
+    if cache_bytes <= 0.0:
+        return None
+
+    cache_frac = min(1.0, max(0.0, cache_bytes / routed_total))
+    hit_rate = 1.0 if cache_frac >= 1.0 - _EPS else min(0.95, cache_frac ** 0.30)
+    n_layers = max(1, card.n_layers)
+    slot_bytes = routed_total / max(1.0, float(n_layers * card.n_experts))
+    tok_slots = cache_bytes / max(1.0, slot_bytes * float(card.n_experts_used) * float(n_layers))
+
+    ram_bw = _clean_bw(rig.host_ram.bw_gbs)
+    heff = _clean_eff(rig.host_ram.efficiency)
+    ram_bw_eff = ram_bw * heff
+    min_pcie = max(1.0, min(_clean_bw(d.pcie_bw_gbs, default=16.0) for d in discrete_devs))
+    pcie_bw_eff = min_pcie * 0.80
+
+    if moe_cpu_share is None:
+        cpu_share = 0.90 if ram_bw_eff > pcie_bw_eff else 0.0
+    else:
+        cpu_share = min(1.0, max(0.0, float(moe_cpu_share)))
+
+    r_moe = min(1.0, max(0.0, float(card.n_experts_used) / float(card.n_experts)))
+    routed_active = routed_total * r_moe * loops
+    non_exp_active = shared_w_bytes * loops
+
+    gpu_exp = hit_rate * routed_active
+    cpu_exp = cpu_share * (1.0 - hit_rate) * routed_active
+    pcie_exp = (1.0 - cpu_share) * (1.0 - hit_rate) * routed_active
+
+    state_rw_bytes = 2.0 * max(0, p.fixed_state_total)
+    gpu_kv_bytes = sum(dkv for d, dkv in zip(rig.devices, p.raw_kv_gib) if not d.unified) * GIB
+    # Use effective BW of the primary discrete device carrying the cache.
+    primary_gpu = max(discrete_devs, key=lambda d: d.usable_gib - d.reserved_gib)
+    gpu_bw_eff = _clean_bw(primary_gpu.bw_gbs) * _clean_eff(primary_gpu.efficiency)
+    if gpu_bw_eff <= 0:
+        return None
+
+    t_gpu_d0 = ((non_exp_active + gpu_exp + state_rw_bytes) / GB) / gpu_bw_eff
+    t_gpu_ctx = ((non_exp_active + gpu_exp + gpu_kv_bytes + state_rw_bytes) / GB) / gpu_bw_eff
+    t_cpu = ((cpu_exp / GB) / ram_bw_eff) if ram_bw_eff > 0 else 0.0
+    t_pcie = ((pcie_exp / GB) / pcie_bw_eff) if pcie_bw_eff > 0 else 0.0
+    t_sync_s = 2.0 * 0.00012  # In-graph CUDA lookup collapses per-layer graph splits.
+    t_launch_s = max(0, card.n_layers) * 0.000035
+
+    step_d0 = t_gpu_d0 + t_cpu + t_pcie + t_sync_s + t_launch_s
+    step_ctx = t_gpu_ctx + t_cpu + t_pcie + t_sync_s + t_launch_s
+    return {
+        "est_tps_d0": round(1.0 / step_d0, 2) if step_d0 > 0 else 0.0,
+        "est_tps": round(1.0 / step_ctx, 2) if step_ctx > 0 else 0.0,
+        "hit_pct": round(hit_rate * 100.0, 1),
+        "cpu_share": round(cpu_share, 2),
+        "tok_slots": round(tok_slots, 2),
+    }
+
+
 def evaluate_model(
     rig: Rig,
     card: ModelCard,
@@ -353,21 +438,64 @@ def evaluate_model(
     include_mmproj: bool = False,
     max_ram_spill_gib: float | None = None,
     concurrent_slots: int = 1,
+    moe_mode: str = "static",
+    moe_cpu_share: float | None = None,
 ) -> FitReport:
     """Evaluate how a model fits on a rig and estimate its roofline decode speed."""
+    if moe_mode not in ("static", "dynamic_cache"):
+        raise ValueError(f"Invalid moe_mode '{moe_mode}'. Expected 'static' or 'dynamic_cache'.")
     ctx_target = max(0, ctx_target)
     k_bpe, v_bpe = parse_kv_quant(kv_quant)
     warns = sanity_check_card(card)
+    hints: list[str] = []
     placement = _place_on_devices(
         rig, card, ctx_target, k_bpe, v_bpe, include_mmproj, concurrent_slots, max_ram_spill_gib
     )
     warns.extend(placement.warnings)
     theo_tps_d0, est_tps_d0, theo_tps, est_tps, bottleneck = _estimate_roofline(rig, card, placement)
+    is_moe = (card.active_params is not None and card.active_params < card.total_params) or card.n_experts > 0
+    has_discrete = any(not d.unified for d in rig.devices)
+
+    mc = _estimate_moe_cache_roofline(rig, card, placement, moe_cpu_share=moe_cpu_share)
+    if mc is not None:
+        hints.append(
+            f"Dynamic MoE cache est: {mc['est_tps_d0']:.1f} t/s @d0 "
+            f"(hit~{mc['hit_pct']:.0f}%, cpu_share={mc['cpu_share']:.2f}, tok_slots={mc['tok_slots']:.2f})"
+        )
+        if mc["tok_slots"] < 1.5:
+            warns.append(
+                f"Low MoE cache capacity ({mc['tok_slots']:.2f} token-slots < 1.5): "
+                "dynamic caching may thrash without high --moe-cache-cpu-share."
+            )
+        if moe_mode == "dynamic_cache":
+            est_tps_d0 = mc["est_tps_d0"]
+            est_tps = mc["est_tps"]
+
     if placement.runnable and (placement.metrics.active_weight_bytes / GB) < 1.5:
         warns.append(
             "Low active weight traffic (<1.5 GB/tok): bandwidth roofline is an upper bound; "
             "real speed may be 20-40% lower due to kernel-launch/dispatch overhead."
         )
+    if placement.runnable and placement.ram_spill_gib > _EPS and placement.ram_headroom_gib < 4.0:
+        warns.append(
+            f"Tight host RAM ({placement.ram_headroom_gib:.2f} GiB < 4.0 GiB headroom): "
+            "llama.cpp --moe-cache-fit may silently fall back to NVMe (-lm dio); pass -nr -lm none --cache-ram 0."
+        )
+    if placement.runnable and has_discrete and placement.vram_headroom_gib < 0.25:
+        warns.append(
+            f"Tight VRAM headroom ({placement.vram_headroom_gib:.2f} GiB < 0.25 GiB): "
+            "large -ub prefill spikes may OOM; lower -c or use -ctv q4_0."
+        )
+    if card.quant.upper().startswith(("IQ", "UD-IQ")):
+        hints.append(f"LUT quant ({card.quant}): expect ~5-10% CUDA dequantization overhead.")
+    if placement.runnable:
+        if is_moe and placement.ram_spill_gib > _EPS:
+            hints.append(
+                "Offloaded MoE: avoid wide ngram-mod (expert-union bandwidth penalty); "
+                "prefer embedded MTP (--spec-draft-n-max 1..2) if present."
+            )
+        elif placement.ram_spill_gib <= _EPS:
+            hints.append("Pure-VRAM fit: --spec-type ngram-mod is viable for edit/code workloads.")
 
     max_ctx_zero = _max_ctx_for_tiers(
         {"ZERO_OFFLOAD"}, rig, card, k_bpe, v_bpe, include_mmproj, concurrent_slots, max_ram_spill_gib
@@ -398,4 +526,11 @@ def evaluate_model(
         est_tps_d0=round(est_tps_d0, 2),
         bottleneck=bottleneck,
         warnings=warns,
+        moe_mode=moe_mode,
+        moe_cache_est_tps_d0=mc["est_tps_d0"] if mc else None,
+        moe_cache_est_tps=mc["est_tps"] if mc else None,
+        moe_cache_hit_pct=mc["hit_pct"] if mc else None,
+        moe_cache_cpu_share=mc["cpu_share"] if mc else None,
+        moe_cache_tok_slots=mc["tok_slots"] if mc else None,
+        hints=hints,
     )
