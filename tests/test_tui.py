@@ -108,6 +108,75 @@ class TestMaximeTUI(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(app.mode, "models")
 
+    async def test_tui_keyboard_mouse_fuzz_and_debug_console(self) -> None:
+        rig = load_rig(EXAMPLES_DIR / "rtx4050_15arh7.json")
+        cards = load_cards(EXAMPLES_DIR / "models.json") * 5  # 35 cards for multi-page fuzz
+        fake_repos = [
+            {"id": f"org/Model-{i}-GGUF", "downloads": 1000 - i, "likes": 50 - i, "lastModified": "2026-12-20"}
+            for i in range(40)
+        ]
+
+        # Test tall wide screen (180x48): uses extra height (page_size > 15) and shows debug console.
+        app = MaximeApp(rig=rig, cards=cards, ctx=16384, kv="q8_0/q4_0", debug=True)
+        with (
+            patch("maxime.tui.search_hf_models", return_value=fake_repos),
+            patch("maxime.tui.cards_from_hf", return_value=cards[:6]),
+        ):
+            async with app.run_test(size=(180, 48)) as pilot:
+                await pilot.pause()
+                self.assertTrue(app.debug_enabled)
+                self.assertGreater(app.page_size, 15)
+                self.assertGreater(len(app.debug_history), 0)
+
+                # Exercise keyboard shortcuts end-to-end.
+                for key in ("s", "f", "c", "k", "n", "p", "question_mark", "down", "up", "d", "d"):
+                    await pilot.press(key)
+                    await pilot.pause()
+                self.assertTrue(app.debug_enabled)
+
+                # Focus search, type safely (must not trigger shortcuts like 'q' or 's'), blur with Escape.
+                await pilot.press("/")
+                await pilot.pause()
+                await pilot.press("q", "w", "e", "n")
+                await pilot.pause()
+                self.assertEqual(app.query_one("#search", Input).value, "qwen")
+                await pilot.press("escape")
+                await pilot.pause()
+                self.assertEqual(app.mode, "models")
+
+                # Click Clear, Search HF, Enter to inspect, Back, Back.
+                await pilot.click("#btn-clear")
+                await pilot.pause()
+                await pilot.click("#btn-hf")
+                await asyncio.sleep(0.15)
+                await pilot.pause()
+                self.assertEqual(app.mode, "hf_repos")
+                await pilot.press("enter")
+                await asyncio.sleep(0.15)
+                await pilot.pause()
+                self.assertEqual(app.mode, "hf_quants")
+                await pilot.click("#btn-back")
+                await pilot.pause()
+                self.assertEqual(app.mode, "hf_repos")
+
+                # Toggle debug via button and verify narrow 80x24 layout does not crash.
+                await pilot.click("#btn-debug")
+                await pilot.pause()
+                self.assertFalse(app.debug_enabled)
+
+        # Verify HF error renders cleanly in #detail (not silent).
+        err_app = MaximeApp(rig=rig, cards=cards[:2], ctx=8192, kv="q8_0/q4_0", debug=True)
+        with patch("maxime.tui.search_hf_models", side_effect=ValueError("network offline")):
+            async with err_app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                self.assertTrue(err_app.query_one("#main").has_class("narrow"))
+                await pilot.click("#btn-hf")
+                await asyncio.sleep(0.15)
+                await pilot.pause()
+                detail_txt = str(err_app.query_one("#detail", Static).content)
+                self.assertIn("network offline", detail_txt)
+                self.assertTrue(any("ERROR:" in line for line in err_app.debug_history))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -43,24 +44,44 @@ def _auth_headers() -> dict[str, str]:
     return headers
 
 
-def _http_get_bytes(url: str, extra_headers: dict[str, str] | None = None, timeout: float = 20.0) -> bytes:
+def _emit(log_fn: Callable[[str], None] | None, msg: str) -> None:
+    if log_fn is not None:
+        log_fn(msg)
+
+
+def _http_get_bytes(
+    url: str,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 20.0,
+    log_fn: Callable[[str], None] | None = None,
+) -> bytes:
     headers = _auth_headers()
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers)
+    t0 = time.monotonic()
+    rng_hdr = extra_headers.get("Range") if extra_headers else None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+            data = resp.read()
+            ms = (time.monotonic() - t0) * 1000.0
+            tag = f"Range {rng_hdr}" if rng_hdr else "GET"
+            _emit(log_fn, f"[HF] {tag} {url} -> {resp.status} ({len(data) / 1024:.1f} KiB, {ms:.0f} ms)")
+            return data
     except urllib.error.HTTPError as exc:
+        ms = (time.monotonic() - t0) * 1000.0
+        _emit(log_fn, f"[HF] ERROR HTTP {exc.code} {url} ({ms:.0f} ms)")
         if exc.code in (401, 403):
             raise ValueError(f"Hugging Face HTTP {exc.code} for {url} (set HF_TOKEN for gated repos)") from exc
         raise ValueError(f"Hugging Face HTTP {exc.code} for {url}: {exc.reason}") from exc
     except urllib.error.URLError as exc:
+        ms = (time.monotonic() - t0) * 1000.0
+        _emit(log_fn, f"[HF] ERROR Network {url} ({ms:.0f} ms): {exc.reason}")
         raise ValueError(f"Network error contacting Hugging Face ({url}): {exc.reason}") from exc
 
 
-def _http_get_json(url: str, timeout: float = 20.0) -> Any:
-    return json.loads(_http_get_bytes(url, timeout=timeout).decode("utf-8"))
+def _http_get_json(url: str, timeout: float = 20.0, log_fn: Callable[[str], None] | None = None) -> Any:
+    return json.loads(_http_get_bytes(url, timeout=timeout, log_fn=log_fn).decode("utf-8"))
 
 
 class HTTPRangeReader:
@@ -72,16 +93,23 @@ class HTTPRangeReader:
         total_size: int,
         chunk_size: int = 256 * 1024,
         fetch_range: Callable[[int, int], bytes] | None = None,
+        log_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.url = url
         self.total_size = max(0, total_size)
         self.chunk_size = max(4096, chunk_size)
         self._pos = 0
         self._cache: dict[int, bytes] = {}
+        self.bytes_fetched = 0
+        self._log_fn = log_fn
         self._fetch_range = fetch_range or self._default_fetch
 
     def _default_fetch(self, start: int, end_inclusive: int) -> bytes:
-        return _http_get_bytes(self.url, extra_headers={"Range": f"bytes={start}-{end_inclusive}"})
+        return _http_get_bytes(
+            self.url,
+            extra_headers={"Range": f"bytes={start}-{end_inclusive}"},
+            log_fn=self._log_fn,
+        )
 
     def _get_chunk(self, idx: int) -> bytes:
         if idx not in self._cache:
@@ -89,7 +117,9 @@ class HTTPRangeReader:
             if start >= self.total_size:
                 return b""
             end = min(self.total_size - 1, start + self.chunk_size - 1)
-            self._cache[idx] = self._fetch_range(start, end)
+            data = self._fetch_range(start, end)
+            self._cache[idx] = data
+            self.bytes_fetched += len(data)
         return self._cache[idx]
 
     def tell(self) -> int:
@@ -182,6 +212,7 @@ def search_hf_models(
     sort: str = "downloads",
     limit: int = 15,
     author: str | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Search Hugging Face Hub for GGUF repositories."""
     params: dict[str, str] = {
@@ -194,8 +225,8 @@ def search_hf_models(
     if author:
         params["author"] = author
     url = f"{_HF_API}?{urllib.parse.urlencode(params)}"
-    data = _http_get_json(url)
-    return [
+    data = _http_get_json(url, log_fn=log_fn)
+    out = [
         {
             "id": str(item.get("id", "")),
             "downloads": int(item.get("downloads") or 0),
@@ -205,15 +236,23 @@ def search_hf_models(
         for item in data
         if isinstance(item, dict)
     ]
+    _emit(log_fn, f"[HF] Search '{query}' (sort={sort}) -> {len(out)} repo(s)")
+    return out
 
 
-def list_repo_ggufs(repo_id: str, revision: str = "main") -> list[dict[str, Any]]:
+def list_repo_ggufs(
+    repo_id: str,
+    revision: str = "main",
+    log_fn: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
     """List GGUF files (with multi-shard grouping) inside a Hugging Face repository."""
     safe_repo = urllib.parse.quote(repo_id, safe="/")
     safe_rev = urllib.parse.quote(revision, safe="")
     url = f"{_HF_API}/{safe_repo}/tree/{safe_rev}?recursive=true"
-    entries = _http_get_json(url)
-    return group_gguf_shards(entries if isinstance(entries, list) else [])
+    entries = _http_get_json(url, log_fn=log_fn)
+    grouped = group_gguf_shards(entries if isinstance(entries, list) else [])
+    _emit(log_fn, f"[HF] Tree {repo_id}: found {len(grouped)} GGUF quant(s)")
+    return grouped
 
 
 def _estimate_params_from_config(cfg: dict[str, Any]) -> int:
@@ -295,6 +334,21 @@ def _cache_key(repo_id: str, path: str, oid: str) -> str:
     return f"{digest}.json"
 
 
+def _derive_quant_card(template: ModelCard, g: dict[str, Any]) -> ModelCard:
+    """Derive a sibling quant's ModelCard from an already-parsed GGUF header in the same repo."""
+    base_size = max(1, template.file_size_bytes)
+    new_size = int(g["total_size"])
+    scale = new_size / base_size
+    data = template.to_dict()
+    data["name"] = Path(g["primary_path"]).stem
+    data["file_size_bytes"] = new_size
+    if g["quant_label"] != "UNKNOWN":
+        data["quant"] = g["quant_label"]
+    data["unstreamed_bytes"] = min(new_size, int(template.unstreamed_bytes * scale))
+    data["routed_expert_bytes"] = min(new_size, int(template.routed_expert_bytes * scale))
+    return ModelCard.from_dict(data)
+
+
 def cards_from_hf(
     repo_id: str,
     quant_filter: str | None = None,
@@ -303,18 +357,23 @@ def cards_from_hf(
     cache_dir: Path | None = None,
     entries: list[dict[str, Any]] | None = None,
     range_fetcher: Callable[[str, int, int], bytes] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+    fast_repo_quants: bool = True,
 ) -> list[ModelCard]:
     """Load ModelCard(s) from a Hugging Face repo without downloading full GGUF weights."""
     cache_root = cache_dir if cache_dir is not None else DEFAULT_HF_CACHE
-    ggufs = list_repo_ggufs(repo_id, revision=revision) if entries is None else group_gguf_shards(entries)
+    ggufs = list_repo_ggufs(repo_id, revision=revision, log_fn=log_fn) if entries is None else group_gguf_shards(entries)
     if quant_filter:
         qf = quant_filter.lower()
         ggufs = [g for g in ggufs if qf in g["primary_path"].lower() or qf in g["quant_label"].lower()]
+        _emit(log_fn, f"[HF] Quant filter '{quant_filter}' -> {len(ggufs)} quant(s)")
 
     if not ggufs:
+        _emit(log_fn, f"[HF] No GGUF files in {repo_id}; falling back to config.json ({quant_fallback})")
         return [card_from_hf_config(repo_id, quant=quant_fallback, revision=revision)]
 
     cards: list[ModelCard] = []
+    template_card: ModelCard | None = None
     safe_repo = urllib.parse.quote(repo_id, safe="/")
     safe_rev = urllib.parse.quote(revision, safe="")
 
@@ -322,25 +381,47 @@ def cards_from_hf(
         cpath = cache_root / _cache_key(repo_id, g["primary_path"], g["oid"])
         if cpath.is_file():
             try:
-                cards.append(ModelCard.from_dict(json.loads(cpath.read_text(encoding="utf-8"))))
+                loaded = ModelCard.from_dict(json.loads(cpath.read_text(encoding="utf-8")))
+                _emit(log_fn, f"[CACHE] HIT {g['primary_path']} -> {cpath.name}")
+                cards.append(loaded)
+                if template_card is None and loaded.file_size_bytes > 0:
+                    template_card = loaded
                 continue
             except (OSError, json.JSONDecodeError, TypeError):
                 pass
 
+        if fast_repo_quants and template_card is not None:
+            card = _derive_quant_card(template_card, g)
+            cache_root.mkdir(parents=True, exist_ok=True)
+            cpath.write_text(json.dumps(card.to_dict(), indent=2) + "\n", encoding="utf-8")
+            _emit(log_fn, f"[HF] Derived {card.name} ({card.quant}, {card.file_size_bytes / 1e9:.2f} GB) from header template")
+            cards.append(card)
+            continue
+
+        _emit(log_fn, f"[CACHE] MISS {g['primary_path']} -> reading remote GGUF header...")
         safe_file = urllib.parse.quote(g["primary_path"], safe="/")
         url = f"{_HF_BASE}/{safe_repo}/resolve/{safe_rev}/{safe_file}"
         fetcher = (lambda s, e, u=url: range_fetcher(u, s, e)) if range_fetcher else None
-        reader = HTTPRangeReader(url=url, total_size=g["primary_size"], fetch_range=fetcher)
+        reader = HTTPRangeReader(url=url, total_size=g["primary_size"], fetch_range=fetcher, log_fn=log_fn)
         stem = Path(g["primary_path"]).stem
+        t0 = time.monotonic()
         card = card_from_stream(
             reader,
             stream_size=g["primary_size"],
             name=stem,
             total_file_size=g["total_size"],
         )
+        ms = (time.monotonic() - t0) * 1000.0
         if g["quant_label"] != "UNKNOWN":
             card.quant = g["quant_label"]
         cache_root.mkdir(parents=True, exist_ok=True)
         cpath.write_text(json.dumps(card.to_dict(), indent=2) + "\n", encoding="utf-8")
+        _emit(
+            log_fn,
+            f"[HF] Parsed {card.name} ({card.arch}, {card.n_layers}L) in {ms:.0f} ms "
+            f"({reader.bytes_fetched / 1024:.1f} KiB fetched)",
+        )
+        if template_card is None and card.file_size_bytes > 0:
+            template_card = card
         cards.append(card)
     return cards

@@ -51,6 +51,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Launch the interactive Textual TUI (optional dependency: 'textual').",
     )
+    p.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug tracing (stderr in CLI; live Debug Console in --tui).",
+    )
     return p
 
 
@@ -106,8 +111,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    log_fn = (lambda msg: print(msg, file=sys.stderr)) if args.debug else None
     if args.search:
-        results = search_hf_models(args.search, sort=args.sort, limit=args.limit, author=args.author)
+        results = search_hf_models(args.search, sort=args.sort, limit=args.limit, author=args.author, log_fn=log_fn)
         if args.as_json:
             print(json.dumps(results, indent=2))
         else:
@@ -150,7 +156,14 @@ def _run(argv: list[str] | None = None) -> int:
     if args.from_gguf:
         cards.append(card_from_gguf(args.from_gguf))
     if args.hf:
-        cards.extend(cards_from_hf(args.hf, quant_filter=args.quant_filter, quant_fallback=args.hf_quant))
+        cards.extend(
+            cards_from_hf(
+                args.hf,
+                quant_filter=args.quant_filter,
+                quant_fallback=args.hf_quant,
+                log_fn=log_fn,
+            )
+        )
 
     if args.tui:
         try:
@@ -162,7 +175,7 @@ def _run(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv)
+        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv, debug=args.debug)
 
     if not cards:
         if args.as_json:

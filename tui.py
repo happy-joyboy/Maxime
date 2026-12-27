@@ -2,11 +2,13 @@
 
 Launch with:
     python3 -m maxime --tui
+    python3 -m maxime --tui --debug
     python3 -m maxime --rig my_rig.json --models model.gguf --tui
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,14 +16,14 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, DataTable, Footer, Header, Input, Select, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, Select, Static
 
 from . import __version__
 from .hf import cards_from_hf, search_hf_models
 from .schema import FitReport, ModelCard, Rig, load_cards
 from .solver import evaluate_model
 
-PAGE_SIZE = 15
+MIN_PAGE_SIZE = 15
 _CTX_OPTIONS = [(f"{c // 1024}K", c) for c in (4096, 8192, 16384, 32768, 65536, 131072)]
 _KV_OPTIONS = [("q8/q4", "q8_0/q4_0"), ("q8/q8", "q8_0/q8_0"), ("f16", "f16")]
 _TIER_OPTIONS = [("All", "all"), ("Zero", "zero"), ("Run", "runnable")]
@@ -37,6 +39,25 @@ _TIER_BADGE = {
     "SAFE_HYBRID": "[bold yellow]HYBR[/bold yellow]",
     "SWAP_OOM": "[bold red]OOM [/bold red]",
 }
+
+_HELP_TEXT = """[bold]Maxime Controls & Where Things Go[/bold]
+
+[bold dim]TOOLBAR[/bold dim]
+  [cyan]Search input[/cyan]  Types a live filter in Local mode; press [bold]Enter[/bold] or [bold]Search HF[/bold] to query Hugging Face Hub.
+  [cyan]×[/cyan]             Clears the search/filter input.
+  [cyan]Search HF[/cyan]     Calls HF Hub API (/api/models?filter=gguf, limit 60) on a background thread.
+  [cyan]Debug[/cyan]         Toggles the live Debug Console at the bottom (same as [bold]d[/bold] or [bold]--debug[/bold]).
+  [cyan]Sort / Tier[/cyan]   Sorts by Fit/Speed, Name, Downloads, Likes, or Newest; filters All / Zero / Runnable.
+  [cyan]Ctx / KV[/cyan]      Re-runs solver math instantly for every visible model at the chosen context & KV quant.
+
+[bold dim]NAVIGATION & DRILL-DOWN[/bold dim]
+  [cyan]↑ / ↓[/cyan]         Highlight row (sidebar updates live).
+  [cyan]Enter[/cyan]         In HF search results, opens remote GGUF headers via HTTP Range (zero weight download).
+  [cyan]Inspect Quants[/cyan] Same as Enter — reads header once, derives sibling quants, caches by OID.
+  [cyan]← Back / Esc[/cyan]  Blurs Search first; otherwise steps back: HF Quants → HF Repos → Local Models.
+  [cyan]n / p[/cyan]         Next / Previous page (page size grows automatically with terminal height).
+  [cyan]? / d / q[/cyan]     Show this help / toggle Debug Console / quit.
+"""
 
 
 def _bar(used: float, total: float, width: int = 18, color: str = "green") -> str:
@@ -125,8 +146,9 @@ def _format_repo_detail(item: dict[str, Any]) -> str:
             f"  Likes:      {item.get('likes', 0):,}",
             f"  Updated:    {item.get('lastModified', '')}",
             "",
-            "[dim]Press Enter or click 'Inspect Quants' to read remote GGUF headers "
-            "via HTTP Range requests (zero weight download, cached locally).[/dim]",
+            "[dim]Press Enter or click 'Inspect Quants' to read the remote GGUF header "
+            "via HTTP Range requests (zero weight download, cached locally). "
+            "Toggle 'Debug' (or press d) to watch every request live.[/dim]",
         ]
     )
 
@@ -155,7 +177,7 @@ class MaximeApp(App[int]):
     }
     #search {
         width: 1fr;
-        min-width: 14;
+        min-width: 12;
         margin-right: 1;
     }
     #btn-clear {
@@ -166,23 +188,28 @@ class MaximeApp(App[int]):
     #btn-hf {
         min-width: 12;
         width: 12;
+        margin-right: 1;
+    }
+    #btn-debug {
+        min-width: 9;
+        width: 9;
     }
     .ctl {
         width: 1fr;
         min-width: 12;
-        max-width: 22;
+        max-width: 24;
         margin-right: 1;
     }
     #main {
         height: 1fr;
     }
     #left-pane {
-        width: 58%;
+        width: 60%;
         border-right: solid $primary-darken-2;
         padding: 0 1;
     }
     #right-pane {
-        width: 42%;
+        width: 40%;
         padding: 1 2;
         background: $surface-darken-1;
     }
@@ -217,20 +244,24 @@ class MaximeApp(App[int]):
         margin: 0 1;
     }
     #page-label {
-        width: 14;
+        width: 16;
         height: 3;
         content-align: center middle;
         color: $text-muted;
     }
-    #detail {
-        margin-bottom: 1;
-    }
     #detail-actions {
         height: 3;
         align: left middle;
+        margin-bottom: 1;
     }
     #detail-actions Button {
         margin-right: 1;
+    }
+    #debug-panel {
+        height: 9;
+        border-top: solid $warning;
+        background: $surface-darken-2;
+        padding: 0 1;
     }
     .hidden {
         display: none;
@@ -245,6 +276,8 @@ class MaximeApp(App[int]):
         Binding("k", "cycle_kv", "KV"),
         Binding("n", "next_page", "Next"),
         Binding("p", "prev_page", "Prev"),
+        Binding("d", "toggle_debug", "Debug"),
+        Binding("question_mark", "show_help", "Help"),
         Binding("escape", "escape_or_back", "Back"),
         Binding("q", "quit", "Quit"),
     ]
@@ -255,6 +288,7 @@ class MaximeApp(App[int]):
         cards: list[ModelCard] | None = None,
         ctx: int = 8192,
         kv: str = "q8_0/q8_0",
+        debug: bool = False,
     ) -> None:
         super().__init__()
         self.rig = rig
@@ -266,12 +300,16 @@ class MaximeApp(App[int]):
         self.search_text = ""
         self.hf_query = ""
         self.page = 0
+        self.page_size = MIN_PAGE_SIZE
+        self.debug_enabled = debug
+        self.debug_history: list[str] = []
 
         self.local_cards: list[ModelCard] = list(cards or [])
         self.mode: str = "models"  # "models" | "hf_repos" | "hf_quants"
         self.hf_repos: list[dict[str, Any]] = []
         self.hf_quants: list[ModelCard] = []
         self.active_repo_id: str = ""
+        self._busy = False
         self._visible_reports: list[FitReport] = []
         self._visible_repos: list[dict[str, Any]] = []
         self._selected_report: FitReport | None = None
@@ -283,6 +321,7 @@ class MaximeApp(App[int]):
             yield Input(placeholder="Filter local or search HF... [/]", id="search")
             yield Button("×", id="btn-clear", variant="default")
             yield Button("Search HF", id="btn-hf", variant="primary")
+            yield Button("Debug", id="btn-debug", variant="warning" if self.debug_enabled else "default")
         with Horizontal(id="toolbar-filters"):
             yield Select(_SORT_OPTIONS, value=self.sort_mode, allow_blank=False, id="sort-select", classes="ctl")
             yield Select(_TIER_OPTIONS, value=self.tier_filter, allow_blank=False, id="tier-select", classes="ctl")
@@ -301,15 +340,57 @@ class MaximeApp(App[int]):
                     yield Button("← Back", id="btn-back", classes="hidden")
                     yield Button("Inspect Quants", id="btn-inspect", variant="success", classes="hidden")
                 yield Static("Select a model to inspect memory & speed.", id="detail")
+        yield RichLog(
+            id="debug-panel",
+            highlight=False,
+            markup=False,
+            wrap=True,
+            classes="" if self.debug_enabled else "hidden",
+        )
         yield Footer()
+
+    def _log(self, msg: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        self.debug_history.append(line)
+        if len(self.debug_history) > 300:
+            self.debug_history = self.debug_history[-300:]
+        if self.is_mounted:
+            self.query_one("#debug-panel", RichLog).write(line)
+
+    def _compute_layout_metrics(self) -> tuple[int, int]:
+        """Compute dynamic page size and left-pane name width to use all terminal space."""
+        height = self.size.height or 36
+        width = self.size.width or 128
+        header_rows = 1 + 3 + 3 + 1  # Header + 2 toolbars + Footer
+        debug_rows = 9 if self.debug_enabled else 0
+        pane_overhead = 1 + 1 + 3  # status + table header + pager
+        avail_rows = height - header_rows - debug_rows - pane_overhead
+        if width < 100:
+            avail_rows = int((height - header_rows - debug_rows) * 0.55) - pane_overhead
+        page_size = max(MIN_PAGE_SIZE, avail_rows)
+
+        left_w = width if width < 100 else int(width * 0.60)
+        return page_size, max(24, left_w - 6)
 
     def on_mount(self) -> None:
         self._apply_responsive_layout(self.size.width)
+        self.page_size, _ = self._compute_layout_metrics()
+        self._log(
+            f"Mounted Maxime v{__version__} · rig={self.rig.name} · "
+            f"local_cards={len(self.local_cards)} · ctx={self.ctx} · kv={self.kv} · "
+            f"terminal={self.size.width}x{self.size.height} · page_size={self.page_size}"
+        )
         self._refresh_table()
         self.query_one("#table", DataTable).focus()
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.width)
+        new_ps, _ = self._compute_layout_metrics()
+        if new_ps != self.page_size:
+            self.page_size = new_ps
+            self._log(f"Resize {event.size.width}x{event.size.height} -> page_size={self.page_size}")
+        self._refresh_table()
 
     def _apply_responsive_layout(self, width: int) -> None:
         main = self.query_one("#main")
@@ -327,23 +408,27 @@ class MaximeApp(App[int]):
     def _refresh_table(self) -> None:
         table = self.query_one("#table", DataTable)
         table.clear(columns=True)
+        self.page_size, left_inner = self._compute_layout_metrics()
 
         if self.mode == "hf_repos":
             repos = list(self.hf_repos)
-            total_pages = max(1, (len(repos) + PAGE_SIZE - 1) // PAGE_SIZE)
+            total_pages = max(1, (len(repos) + self.page_size - 1) // self.page_size)
             self.page = max(0, min(self.page, total_pages - 1))
-            start = self.page * PAGE_SIZE
-            self._visible_repos = repos[start : start + PAGE_SIZE]
+            start = self.page * self.page_size
+            self._visible_repos = repos[start : start + self.page_size]
             self._visible_reports = []
+            repo_w = max(28, left_inner - 30)
             table.add_columns("Repo ID", "Downloads", "Likes", "Updated")
             for item in self._visible_repos:
                 table.add_row(
-                    str(item.get("id", ""))[:34],
+                    str(item.get("id", ""))[:repo_w],
                     f"{item.get('downloads', 0):,}",
                     f"{item.get('likes', 0):,}",
                     str(item.get("lastModified", "")),
                 )
-            self._set_status(f"HF '{self.hf_query}' · {len(repos)} repo(s) · Enter or Inspect Quants")
+            self._set_status(
+                f"HF '{self.hf_query}' · {len(repos)} repo(s) · showing {len(self._visible_repos)}/page · Enter/Inspect"
+            )
             self.query_one("#page-label", Static).update(f"Page {self.page + 1}/{total_pages}")
             self.query_one("#btn-prev", Button).disabled = self.page == 0
             self.query_one("#btn-next", Button).disabled = self.page >= total_pages - 1
@@ -369,18 +454,19 @@ class MaximeApp(App[int]):
         else:
             reports.sort(key=lambda r: r.model_name.lower())
 
-        total_pages = max(1, (len(reports) + PAGE_SIZE - 1) // PAGE_SIZE)
+        total_pages = max(1, (len(reports) + self.page_size - 1) // self.page_size)
         self.page = max(0, min(self.page, total_pages - 1))
-        start = self.page * PAGE_SIZE
-        self._visible_reports = reports[start : start + PAGE_SIZE]
+        start = self.page * self.page_size
+        self._visible_reports = reports[start : start + self.page_size]
         self._visible_repos = []
 
+        model_w = max(24, left_inner - 36)
         table.add_columns("Tier", "Model", "Arch", "D0", "Ctx", "Max0")
         for r in self._visible_reports:
             badge = _TIER_BADGE.get(r.tier, r.tier)
             table.add_row(
                 badge,
-                r.model_name[:26],
+                r.model_name[:model_w],
                 r.arch[:13],
                 f"{r.est_tps_d0:.1f}",
                 f"{r.est_tps:.1f}",
@@ -388,7 +474,9 @@ class MaximeApp(App[int]):
             )
 
         src = f"HF: {self.active_repo_id}" if self.mode == "hf_quants" else "Local"
-        self._set_status(f"{src} · {len(reports)} model(s) · ctx={self.ctx:,} · kv={self.kv}")
+        self._set_status(
+            f"{src} · {len(reports)} model(s) · {self.page_size}/page · ctx={self.ctx:,} · kv={self.kv}"
+        )
         self.query_one("#page-label", Static).update(f"Page {self.page + 1}/{total_pages}")
         self.query_one("#btn-prev", Button).disabled = self.page == 0
         self.query_one("#btn-next", Button).disabled = self.page >= total_pages - 1
@@ -426,7 +514,9 @@ class MaximeApp(App[int]):
             self._selected_repo = item
             self._selected_report = None
             self.query_one("#detail", Static).update(_format_repo_detail(item))
-            self.query_one("#btn-inspect", Button).remove_class("hidden")
+            inspect_btn = self.query_one("#btn-inspect", Button)
+            inspect_btn.remove_class("hidden")
+            inspect_btn.disabled = self._busy
             self._sync_back_button()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -436,10 +526,11 @@ class MaximeApp(App[int]):
             self._show_report(event.cursor_row)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        self._log(f"RowSelected mode={self.mode} row={event.cursor_row}")
         if self.mode == "hf_repos":
             self._show_repo(event.cursor_row)
             if self._selected_repo:
-                self._inspect_repo_async(self._selected_repo["id"])
+                self._start_inspect(self._selected_repo["id"])
         else:
             self._show_report(event.cursor_row)
 
@@ -454,13 +545,15 @@ class MaximeApp(App[int]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search":
             q = event.value.strip()
+            self._log(f"InputSubmitted search='{q}'")
             if q:
-                self._search_hf_async(q)
+                self._start_search(q)
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if not self.is_mounted or event.value == Select.BLANK:
             return
         sid = event.select.id
+        self._log(f"SelectChanged {sid} -> {event.value}")
         if sid == "ctx-select":
             self.ctx = int(event.value)
         elif sid == "kv-select":
@@ -471,12 +564,13 @@ class MaximeApp(App[int]):
         elif sid == "sort-select":
             self.sort_mode = str(event.value)
             if self.mode == "hf_repos" and self.hf_query and self.sort_mode in ("downloads", "likes", "lastModified"):
-                self._search_hf_async(self.hf_query)
+                self._start_search(self.hf_query)
                 return
         self._refresh_table()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
+        self._log(f"ButtonPressed {bid} (mode={self.mode})")
         if bid == "btn-clear":
             self.query_one("#search", Input).value = ""
             self.search_text = ""
@@ -484,52 +578,96 @@ class MaximeApp(App[int]):
             self._refresh_table()
         elif bid == "btn-hf":
             q = self.query_one("#search", Input).value.strip() or "qwen"
-            self._search_hf_async(q)
+            self._start_search(q)
+        elif bid == "btn-debug":
+            self.action_toggle_debug()
         elif bid == "btn-prev":
             self.action_prev_page()
         elif bid == "btn-next":
             self.action_next_page()
         elif bid == "btn-inspect" and self._selected_repo:
-            self._inspect_repo_async(self._selected_repo["id"])
+            self._start_inspect(self._selected_repo["id"])
         elif bid == "btn-back":
             self.action_go_back()
 
+    def _start_search(self, query: str) -> None:
+        self._busy = True
+        self.hf_query = query
+        self._set_status(f"Searching Hugging Face for '{query}'...")
+        self.query_one("#detail", Static).update(
+            f"[bold cyan]Searching Hugging Face...[/bold cyan]\n\nQuery: [bold]{query}[/bold]\n"
+            f"[dim]Calling /api/models?filter=gguf (limit=60)...[/dim]"
+        )
+        self._search_hf_async(query)
+
     @work(thread=True)
     def _search_hf_async(self, query: str) -> None:
-        self.hf_query = query
         hf_sort = self.sort_mode if self.sort_mode in ("downloads", "likes", "lastModified") else "downloads"
-        self.call_from_thread(self._set_status, f"Searching Hugging Face for '{query}'...")
+        self.call_from_thread(self._log, f"Starting HF search: query='{query}', sort={hf_sort}, limit=60")
         try:
-            results = search_hf_models(query, sort=hf_sort, limit=45)
+            results = search_hf_models(
+                query,
+                sort=hf_sort,
+                limit=60,
+                log_fn=lambda msg: self.call_from_thread(self._log, msg),
+            )
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"HF search error: {exc}")
+            self.call_from_thread(self._apply_hf_error, f"HF search failed: {exc}")
             return
         self.call_from_thread(self._apply_hf_results, results)
 
     def _apply_hf_results(self, results: list[dict[str, Any]]) -> None:
+        self._busy = False
         self.hf_repos = results
         self.mode = "hf_repos"
         self.page = 0
+        self._log(f"Applied HF search results: {len(results)} repo(s)")
         self._refresh_table()
         self.query_one("#table", DataTable).focus()
 
+    def _start_inspect(self, repo_id: str) -> None:
+        self._busy = True
+        self.query_one("#btn-inspect", Button).disabled = True
+        self._set_status(f"Inspecting {repo_id}...")
+        self.query_one("#detail", Static).update(
+            f"[bold cyan]Inspecting {repo_id}...[/bold cyan]\n\n"
+            f"[dim]1. Listing GGUF files via HF tree API\n"
+            f"2. Reading remote GGUF header via HTTP Range (~256 KiB)\n"
+            f"3. Deriving sibling quants & running solver[/dim]"
+        )
+        self._inspect_repo_async(repo_id)
+
     @work(thread=True)
     def _inspect_repo_async(self, repo_id: str) -> None:
-        self.call_from_thread(self._set_status, f"Reading remote GGUF headers for {repo_id}...")
+        self.call_from_thread(self._log, f"Inspecting repo: {repo_id}")
         try:
-            cards = cards_from_hf(repo_id)
+            cards = cards_from_hf(
+                repo_id,
+                log_fn=lambda msg: self.call_from_thread(self._log, msg),
+                fast_repo_quants=True,
+            )
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"Error reading {repo_id}: {exc}")
+            self.call_from_thread(self._apply_hf_error, f"Error inspecting {repo_id}: {exc}")
             return
         self.call_from_thread(self._apply_hf_quants, repo_id, cards)
 
     def _apply_hf_quants(self, repo_id: str, cards: list[ModelCard]) -> None:
+        self._busy = False
         self.active_repo_id = repo_id
         self.hf_quants = cards
         self.mode = "hf_quants"
         self.page = 0
+        self._log(f"Loaded {len(cards)} quant(s) for {repo_id} -> switching to hf_quants view")
         self._refresh_table()
         self.query_one("#table", DataTable).focus()
+
+    def _apply_hf_error(self, message: str) -> None:
+        self._busy = False
+        self.query_one("#btn-inspect", Button).disabled = False
+        self._set_status(message)
+        self._log(f"ERROR: {message}")
+        self.query_one("#detail", Static).update(f"[bold red]Error[/bold red]\n\n{message}")
+        self._sync_back_button()
 
     def _cycle_select(self, select_id: str, options: list[tuple[str, Any]]) -> None:
         sel = self.query_one(select_id, Select)
@@ -541,6 +679,7 @@ class MaximeApp(App[int]):
         sel.value = vals[(idx + 1) % len(vals)]
 
     def action_focus_search(self) -> None:
+        self._log("Action: focus_search")
         self.query_one("#search", Input).focus()
 
     def action_cycle_sort(self) -> None:
@@ -557,15 +696,36 @@ class MaximeApp(App[int]):
 
     def action_next_page(self) -> None:
         self.page += 1
+        self._log(f"Action: next_page -> {self.page + 1}")
         self._refresh_table()
 
     def action_prev_page(self) -> None:
         self.page = max(0, self.page - 1)
+        self._log(f"Action: prev_page -> {self.page + 1}")
         self._refresh_table()
+
+    def action_toggle_debug(self) -> None:
+        self.debug_enabled = not self.debug_enabled
+        panel = self.query_one("#debug-panel", RichLog)
+        btn = self.query_one("#btn-debug", Button)
+        if self.debug_enabled:
+            panel.remove_class("hidden")
+            btn.variant = "warning"
+            self._log("Debug console enabled (press d to hide)")
+        else:
+            panel.add_class("hidden")
+            btn.variant = "default"
+        self.page_size, _ = self._compute_layout_metrics()
+        self._refresh_table()
+
+    def action_show_help(self) -> None:
+        self._log("Action: show_help")
+        self.query_one("#detail", Static).update(_HELP_TEXT)
 
     def action_escape_or_back(self) -> None:
         search_input = self.query_one("#search", Input)
         if search_input.has_focus:
+            self._log("Action: escape (blur search -> focus table)")
             self.query_one("#table", DataTable).focus()
             return
         self.action_go_back()
@@ -574,10 +734,12 @@ class MaximeApp(App[int]):
         if self.mode == "hf_quants":
             self.mode = "hf_repos"
             self.page = 0
+            self._log("Action: go_back hf_quants -> hf_repos")
             self._refresh_table()
         elif self.mode == "hf_repos":
             self.mode = "models"
             self.page = 0
+            self._log("Action: go_back hf_repos -> models")
             self._refresh_table()
 
 
@@ -586,6 +748,7 @@ def run_tui(
     cards: list[ModelCard] | None = None,
     ctx: int = 8192,
     kv: str = "q8_0/q8_0",
+    debug: bool = False,
 ) -> int:
     """Launch the interactive Maxime Textual TUI."""
     initial_cards = list(cards) if cards else []
@@ -593,6 +756,6 @@ def run_tui(
         sample = Path(__file__).with_name("examples") / "models.json"
         if sample.is_file():
             initial_cards = load_cards(sample)
-    app = MaximeApp(rig=rig, cards=initial_cards, ctx=ctx, kv=kv)
+    app = MaximeApp(rig=rig, cards=initial_cards, ctx=ctx, kv=kv, debug=debug)
     result = app.run()
     return int(result or 0)
