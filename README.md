@@ -1,4 +1,4 @@
-# Maxime `v0.4.0`
+# Maxime `v0.5.0`
 
 A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM fits on your hardware, how much context it can hold, and how fast it can decode** — before you waste 15 GB downloading the wrong quant.
 
@@ -9,46 +9,41 @@ A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM 
 
 ---
 
-## Real-Hardware Showcase & Validation Benchmarks (RTX 4050 6 GB + 16 GB DDR5-4800)
+## Real-Hardware Validation (`RTX 4050 6 GB` + `16 GB DDR5-4800`)
 
-Validated on **2026-12-27** on a Lenovo IdeaPad 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s ×0.90`, `2×8 GiB` DDR5-4800 @ `51.5 GB/s ×0.95`, `reserved_gib=0.25`) vs live `llama.cpp` / `llama-swap` telemetry (`scorecard_latest.json`) and **Tuna** tuned winners — **zero hardcoded model lookup tables**:
+Validated against live **`llama.cpp 1.2.0`** telemetry on a Lenovo IdeaPad 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s ×0.90`, `2×8 GiB` DDR5-4800 @ `51.5 GB/s ×0.95`, `reserved_gib=0.25`) — **zero hardcoded model lookup tables**:
 
-- **20 standard `CUDA0` models (no `<1.5 GB/tok` dispatch warning):** **2.8% median absolute error** (`4.2%` mean, `10.5%` max) — **14/20 within ±5%**, **18/20 within ±10%**, **20/20 within ±10.6%**.
-- **All 25 unique runnable `CUDA0` models (incl. auto-flagged `<1.5 GB/tok` MoEs):** **16/25 within ±5%**, **23/25 within ±10.6%**. The only 2 outliers (`Granite-4.0-H-Tiny` `+26.5%`, `Ling-3.0-tiny` `+37.1%`) are both **automatically flagged** by Maxime's `<1.5 GB/tok` kernel-launch/dispatch overhead warning.
-- **Offloaded MoE Tuna winners:** `LFM2.5-24B-A2B-Heretic` (`46.0` vs `45.8 t/s`, **`+0.4%`**) and `Qwen3.6-35B-A3B` (`40.5` vs `39.5 t/s`, **`+2.6%`**).
+- **20 standard `CUDA0` models:** **2.8% median absolute error** (`14/20` within ±5%, `18/20` within ±10%).
+- **Tiny-active VRAM MoEs** (now modeled with a per-layer kernel launch floor): `Granite-4.0-H-Tiny` improved `+26.5% → +2.4%`, `Ling-3.0-tiny` improved `+37.1% → +7.4%`.
+- **Dynamic MoE cache (`--moe-mode dynamic_cache`):** `Qwen3.6-35B-A3B` (`+6.2%`), `gpt-oss-20b` (`+6.3%`), `LFM2.5-24B-A2B` (`+14.6%`).
 
-| Model | Arch | Ctx / KV | Maxime Tier | Maxime `D0` | Real `D0` (Hardware / Tuna) | Error | Notes |
-| :--- | :--- | :---: | :--- | ---: | ---: | :---: | :--- |
-| **Qwen3.5-4B** (`Q6_K`) | `hybrid_linear` | `32K q8/q4` | `ZERO_OFFLOAD` | **47.6** t/s | **47.6** t/s | **`+0.1%`** | Gated DeltaNet |
-| **LFM2.5-24B-A2B-Heretic** (`IQ4_XS`) | `moe` (CPU+GPU) | `64K q8/q4` | `SAFE_HYBRID` | **46.0** t/s | **45.8** t/s *(Tuna)* | **`+0.4%`** | `--n-cpu-moe 27` (`34.8` pre-Tuna) |
-| **Qwen2.5-Coder-3B** (`Q6_K`) | `dense` | `16K q8/q8` | `ZERO_OFFLOAD` | **68.1** t/s | **67.7** t/s | **`+0.5%`** | Dense 3B |
-| **Qwensploit-V2-4B** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q4` | `ZERO_OFFLOAD` | **59.9** t/s | **59.3** t/s | **`+1.0%`** | Verified `131K` zero-offload |
-| **Qwen3-4B-Thinking-2507** (`Q8_0`) | `dense` | `16K q8/q4` | `ZERO_OFFLOAD` | **40.4** t/s | **39.8** t/s | **`+1.4%`** | Dense 4B `Q8_0` |
-| **Phi-4-mini-instruct** (`Q6_K`) | `swa` | `32K q8/q4` | `ZERO_OFFLOAD` | **54.8** t/s | **55.6** t/s | **`-1.5%`** | SWA |
-| **Ministral-3-3B** (`Q6_K`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **61.2** t/s | **60.2** t/s | **`+1.7%`** | Dense 3B |
-| **DeepSeek-R1-Qwen3-8B** (`IQ4_XS`) | `dense` | `16K q8/q4` | `ZERO_OFFLOAD` | **40.8** t/s | **41.6** t/s | **`-1.8%`** | Dense 8B |
-| **DeepHat-V1-7B** (`Q4_K_M`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **39.5** t/s | **40.4** t/s | **`-2.3%`** | Dense 7B |
-| **Qwen3.6-35B-A3B** (`UD-IQ3_XXS`) | `moe` (CPU+GPU) | `131K q8/q4` | `SAFE_HYBRID` | **40.5** t/s | **39.5** t/s *(Tuna)* | **`+2.6%`** | `--n-cpu-moe 33` (`35.7` pre-Tuna) |
-| **CyberSecQwen-4B** (`Q6_K`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **52.3** t/s | **50.9** t/s | **`+2.7%`** | Dense 4B |
-| **Qwen2.5-Coder-7B** (`Q4_K_M`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **39.5** t/s | **40.8** t/s | **`-3.2%`** | `MaxCtx0=32,768` exact |
-| **LFM2.5-8B-A1B** (`Q4_K_M`) | `moe` (VRAM) | `87K q8/q4` | `ZERO_OFFLOAD` | **160.7** t/s | **154.8** t/s | **`+3.8%`** | 100% VRAM hybrid MoE |
-| **Granite-4.0-H-Micro** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q4` | `ZERO_OFFLOAD` | **82.5** t/s | **79.0** t/s | **`+4.5%`** | Hybrid Mamba2 |
-| **Qwen3.5-2B** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q8` | `ZERO_OFFLOAD` | **131.1** t/s | **124.8** t/s | **`+5.0%`** | `MaxCtx0=262,144` exact |
-| **Spark-X2.6-4B** (`IQ4_XS`) | `swa` | `64K q8/q8` | `ZERO_OFFLOAD` | **73.9** t/s | **68.1** t/s | **`+8.5%`** | SWA 4B |
-| **Gemma-4-E4B-It** (`Q4_K_M`) | `swa` | `131K q8/q4` | `SAFE_HYBRID` | **56.3** t/s | **51.8** t/s | **`+8.6%`** | SWA + PLE unstreamed |
-| **Qwen3.5-9B** (`IQ4_XS`) | `hybrid_linear` | `40K q8/q4` | `SAFE_HYBRID` | **33.6** t/s | **37.1** t/s | **`-9.5%`** | Conservative (`540 MB` CPU-mapped embd) |
-| **Aegis-SecOps-3B** (`Q6_K`) | `looped` (`2×`) | `32K q8/q4` | `SAFE_HYBRID` | **28.3** t/s | **31.5** t/s | **`-10.1%`** | Looped (`num_loops=2`) detected from GGUF |
-| **gpt-oss-20b** (`MXFP4`) | `moe` (CPU+GPU) | `131K q8/q4` | `SAFE_HYBRID` | **29.3** t/s | **32.8** t/s | **`-10.5%`** | Conservative MoE sync overhead |
-| **Granite-4.0-H-Tiny** (`Q4_K_M`) | `moe` (VRAM) | `131K q8/q4` | `ZERO_OFFLOAD` | **167.7** t/s | **132.6** t/s | `+26.5%` | Auto-flagged `<1.5 GB/tok` dispatch bound |
-| **Ling-3.0-tiny** (`Q4_K_M`) | `moe` (MLA+VRAM) | `32K q8/q8` | `ZERO_OFFLOAD` | **228.1** t/s | **166.4** t/s | `+37.1%` | Auto-flagged `<1.5 GB/tok` dispatch bound |
+### Reading the Numbers
 
-> **Why this matters:** On the exact same 6 GB laptop GPU, a **35B hybrid MoE** runs at ~40 t/s while a **7B dense** runs at ~40 t/s and a **3B looped** model runs at ~31 t/s. Parameter count alone lies; active byte traffic and KV architecture tell the truth.
->
-> **Honest Edge Cases & TUI Performance:**
-> - **Ultra-tiny active MoEs (`<1.5 GB/tok`):** automatically warned (`20–40%` dispatch ceiling).
-> - **Conservative safety margins:** `Qwen3-Coder-30B-A3B` at `102K` is flagged `SWAP_OOM` (`-0.50 GiB` over conservative `10.94 GiB` RAM cap), advising `≤89K` `SAFE_HYBRID`.
-> - **`Vulkan0` iGPU models (`fim-coder-1.5b`, `embed`, `rerank`):** evaluate against an iGPU/Vulkan rig profile rather than a CUDA-only rig.
-> - **TUI responsiveness (29 local models):** `1×` mount refresh (`eval=9.0 ms`, `render=16.8 ms`); cached filter/sort/page/debug refreshes run in **`eval=0.0 ms`, `render=2.0–4.1 ms`**.
+| Column | Meaning |
+| :--- | :--- |
+| **`D0 t/s`** | Decode speed (tokens/sec) at **empty context** (`0` prompt tokens) — pure weight & state bandwidth. |
+| **`Ctx t/s`** | Decode speed at the full target context (`--ctx`), including per-token **KV cache** reads. |
+| **`MaxCtx0` / `MaxCtxH`** | Max context fitting **100% in VRAM** (`ZERO_OFFLOAD`) vs. **GPU + host RAM** (`SAFE_HYBRID`). |
+| **`Tier`** | `ZERO_OFFLOAD` (100% VRAM), `SAFE_HYBRID` (GPU + RAM offload), or `SWAP_OOM` (exceeds safe budget). |
+| **`Error`** | `(Predicted − Measured) / Measured`. Negative = conservative (hardware ran faster). |
+
+### Architecture-Diverse Results
+
+| Model | Arch | Tier | Ctx | Predicted `D0` | Measured `D0` | Error |
+| :--- | :--- | :--- | :---: | ---: | ---: | :---: |
+| **Qwen3.5-4B** | `hybrid_linear` | `ZERO_OFFLOAD` | `32K` | **47.6** t/s | **47.6** t/s | **`0.0%`** |
+| **Spark-X2.6-4B** | `swa` | `ZERO_OFFLOAD` | `32K` | **71.1** t/s | **71.3** t/s | **`-0.3%`** |
+| **Qwen3.5-2B** | `hybrid_linear` | `ZERO_OFFLOAD` | `32K` | **131.1** t/s | **128.1** t/s | **`+2.3%`** |
+| **Granite-4.0-H-Tiny** | `moe (VRAM)` | `ZERO_OFFLOAD` | `32K` | **135.8** t/s | **132.6** t/s | **`+2.4%`** |
+| **Qwen2.5-Coder-7B** | `dense` | `ZERO_OFFLOAD` | `32K` | **38.8** t/s | **40.8** t/s | **`-4.9%`** |
+| **Qwen3.6-35B-A3B** | `moe (dyn cache)` | `SAFE_HYBRID` | `32K` | **52.8** t/s | **49.7** t/s | **`+6.2%`** |
+| **gpt-oss-20b** | `moe (dyn cache)` | `SAFE_HYBRID` | `32K` | **37.0** t/s | **34.8** t/s | **`+6.3%`** |
+| **Ling-3.0-tiny** | `moe (VRAM + MLA)` | `ZERO_OFFLOAD` | `32K` | **191.4** t/s | **178.2** t/s | **`+7.4%`** |
+| **Gemma-4-E4B** | `swa` | `ZERO_OFFLOAD` | `131K` | **56.3** t/s | **52.3** t/s | **`+7.6%`** |
+| **Aegis-SecOps-3B** | `looped (2×)` | `ZERO_OFFLOAD` | `32K` | **28.3** t/s | **31.5** t/s | **`-10.1%`** |
+| **LFM2.5-24B-A2B** | `moe (dyn cache)` | `SAFE_HYBRID` | `32K` | **60.3** t/s | **52.6** t/s | **`+14.6%`** |
+
+> **Why this matters:** On the exact same 6 GB laptop GPU, a **35B hybrid MoE** runs at **~50 t/s**, a **7B dense** runs at **~41 t/s**, and a **3B looped** model runs at **~31 t/s**. Parameter count alone lies; active byte traffic and KV architecture tell the truth.
 
 ---
 
@@ -144,7 +139,8 @@ An AI assistant (Claude Code, Codex, Cursor, Antigravity, etc.) can **cruise Max
    - `tier`: `ZERO_OFFLOAD` (100% VRAM), `SAFE_HYBRID` (GPU + RAM offload within budget), `SWAP_OOM` (exceeds RAM or `--max-ram-spill` — suggest a smaller quant or lower `--ctx`).
    - `est_tps_d0` / `est_tps`: estimated decode tok/s at empty context vs `ctx_target`.
    - `max_ctx_zero_offload` / `max_ctx_hybrid`: max context before spilling to RAM / before OOM.
-   - `ram_spill_gib`, `vram_headroom_gib`, `ram_headroom_gib`, `bottleneck`, and `warnings` (always surface `<1.5 GB/tok` dispatch-bound warnings to the user).
+   - `ram_spill_gib`, `vram_headroom_gib`, `ram_headroom_gib`, `bottleneck`, `warnings`, and `hints`.
+   - `moe_mode`, `moe_cache_est_tps_d0`, `moe_cache_est_tps`, `moe_cache_hit_pct`, `moe_cache_cpu_share`, `moe_cache_tok_slots` (populated for hybrid MoEs).
 
 5. **Exit codes & agent tips:**
    - `0` = success, `2` = bad args, missing file/rig, or missing optional `textual`.
@@ -163,22 +159,20 @@ The solver math is **100% vendor-agnostic** — bandwidth physics (`bytes / (GB/
 
 ---
 
-## How MoE & Roofline Physics Work
+## How Roofline & Architecture Math Works
 
 Maxime separates base-10 **`GB` (`10⁹`)** for bandwidth & traffic from binary **`GiB` (`2³⁰`)** for VRAM/RAM capacities:
 
-1. **Exact active weight bytes (from GGUF tensor offsets):** Splits every model into `unstreamed_bytes` (untied `token_embd` / PLE lookup tables), `routed_expert_bytes` (`ffn_*_exps`), and `shared_w_bytes`:
-   ```
-   active_w_bytes = shared_w_bytes + routed_expert_bytes * (n_experts_used / n_experts)
-   ```
-2. **KV-first hybrid placement:** When an MoE overflows VRAM, Maxime mirrors `llama.cpp` (`-ot "exps=CPU"` / `--n-cpu-moe`) by pinning **KV + scratch** to VRAM first, then **shared layers**, then filling leftover VRAM with routed experts.
-3. **Split VRAM + DDR5 decode:** Spilled experts execute directly on host DDR5 (no full-weight PCIe streaming per token); only the small residual vector crosses PCIe.
-4. **Graph-split sync penalty:** Every CPU-offloaded MoE layer forces 2 syncs per token (`GPU attn → CPU experts → GPU residual`): `offloaded_layers × 2 × 0.12 ms`.
+1. **Architecture-aware KV & state sizing:** Computes exact KV footprint for `dense`, `swa` (capped sliding-window layers), `hybrid_linear` (full-attention layers + fixed SSM/DeltaNet state), `mla` (compressed latent cache), and `looped` (`num_loops` compute passes).
+2. **Per-layer kernel launch floor:** Applies a hardware-agnostic launch latency floor (`15 µs/layer` dense, `35 µs/layer` MoE) to estimated decode time when real byte traffic is present, keeping tiny-active MoEs honest without GPU-specific constants.
+3. **Static vs. Dynamic MoE caching:**
+   - **Static (`--moe-mode static`):** Mirrors `--n-cpu-moe` — pins KV + scratch first, splits active experts by VRAM fraction, and adds per-offloaded-layer graph-split sync (`2 × 0.12 ms`).
+   - **Dynamic cache (`--moe-mode dynamic_cache`):** Models per-expert VRAM caching (`h = min(0.95, f^0.30)`), splits cache misses between host RAM and PCIe (`--moe-cpu-share`, auto-selecting `0.90` when `ram_bw_eff > pcie_bw_eff` else `0.0`), and warns when `< 1.5` token-slots fit.
+4. **Hardware-agnostic guardrails:** Flags tight host RAM (`< 4.0 GiB` headroom on hybrid offload, advising `-nr -lm none --cache-ram 0`), tight `ZERO_OFFLOAD` VRAM (`< 0.25 GiB`), `IQ*` LUT overhead, and speculative decoding viability (`ngram-mod` vs. embedded MTP).
 
-### Honest Margins of Error (What Math Alone Doesn't Predict)
-- **Dense, SWA, Hybrid Linear, MLA, Looped:** typically within **±5–15%** of real `llama.cpp` decode speed.
-- **Tiny-active MoEs (`<1.5 GB/tok`):** kernel-launch/dispatch latency dominates below peak VRAM bandwidth — Maxime flags these explicitly instead of faking a GPU-specific constant.
-- **Dynamic expert caching (`--moe-cache-mib`) & speculative decoding (`ngram-mod` / MTP):** Maxime models **static placement** and **1 token per weight pass**, giving a clean baseline to measure whether dynamic caching or speculation actually wins.
+### Honest Margins of Error
+- **Dense, SWA, Hybrid Linear, MLA, Looped:** typically within **±5–10%** of real `llama.cpp` decode speed.
+- **Speculative decoding (`ngram-mod` / MTP):** Maxime models **1 token per weight pass** (raw decode), giving a clean baseline separate from speculative edit bursts.
 - **Recall quality:** VRAM capacity ≠ effective needle-in-a-haystack recall depth.
 
 ---
@@ -200,7 +194,9 @@ Maxime separates base-10 **`GB` (`10⁹`)** for bandwidth & traffic from binary 
 | `--hf REPO_ID` | Zero-download HF repo inspection (falls back to `config.json` with `--hf-quant`). |
 | `--quant-filter SUBSTR` | Substring filter for `--hf` GGUF quants (e.g. `IQ4_XS`, `Q4_K_M`). |
 | `--ctx INT` | Target context length (default `8192`). |
-| `--kv SPEC` | KV cache quant: `f16`, `bf16`, `q8_0`, `q4_0`, or asymmetric `q8_0/q4_0`. |
+| `--kv SPEC` | KV cache quant: `f16`, `bf16`, `q8_0`, `f8_e4m3`, `q5_1`, `q5_0`, `q4_0`, or asymmetric `q8_0/q4_0`. |
+| `--moe-mode MODE` | Hybrid MoE decode model: `static` (`--n-cpu-moe`) or `dynamic_cache` (`--moe-cache-mib`). |
+| `--moe-cpu-share FLOAT` | Override CPU miss share (`0.0–1.0`) for `dynamic_cache` (default: auto from RAM vs. PCIe BW). |
 | `--max-ram-spill FLOAT` | Cap host RAM offload in GiB (`0` = strict zero-offload). |
 | `--slots INT` | Concurrent KV slots (default `1`). |
 | `--include-mmproj` | Include vision projector bytes. |
@@ -248,9 +244,9 @@ register_arch("my_arch", calc_my_arch)
 
 ---
 
-## Roadmap (`v0.5+`)
+## Roadmap (`v0.6+`)
 
-- **v0.5** — Self-calibration (`--calibrate`) from `llama-bench -o json` or external benchmark/YAML workflows to tune `efficiency` / `bw_gbs` in `rig.json` without coupling Maxime to any specific harness.
+- **v0.6** — Self-calibration (`--calibrate`) from `llama-bench -o json` or external benchmark/YAML workflows to tune `efficiency` / `bw_gbs` in `rig.json` without coupling Maxime to any specific harness.
 
 ## Feature Requests (On Demand)
 
