@@ -923,6 +923,108 @@ class TestMaximeUnits(unittest.TestCase):
         self.assertEqual(cc.kv_lora_rank, 512)
         self.assertGreater(cc.file_size_bytes, 0)
 
+    def test_scan_models_merge_save_and_cli(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from maxime.cli import main as cli_main
+        from maxime.schema import load_cards, merge_cards, save_cards, scan_models
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            sub_single = root / "persona" / "nested"
+            sub_single.mkdir(parents=True)
+            single_path = sub_single / "demo.gguf"
+            _build_synthetic_gguf(
+                single_path,
+                arch="llama",
+                name="Nested Demo",
+                kvs={
+                    "llama.block_count": (4, 32),
+                    "llama.attention.head_count": (4, 32),
+                    "llama.attention.head_count_kv": (4, 8),
+                    "llama.embedding_length": (4, 4096),
+                    "llama.context_length": (4, 8192),
+                },
+                tensors=[("blk.0.attn_q.weight", [1024])],
+                pad_bytes=512,
+            )
+            raw = single_path.read_bytes()
+            mmproj = sub_single / "mmproj-F16.gguf"
+            mmproj.write_bytes(b"M" * 4096)
+
+            sub_shard = root / "coding" / "sharded"
+            sub_shard.mkdir(parents=True)
+            shard1_path = sub_shard / "big-00001-of-00002.gguf"
+            _build_synthetic_gguf(
+                shard1_path,
+                arch="llama",
+                name="Sharded Demo",
+                kvs={
+                    "llama.block_count": (4, 32),
+                    "llama.attention.head_count": (4, 32),
+                    "llama.attention.head_count_kv": (4, 8),
+                    "llama.embedding_length": (4, 4096),
+                    "llama.context_length": (4, 8192),
+                },
+                tensors=[("blk.0.attn_q.weight", [1024])],
+                pad_bytes=512,
+            )
+            shard_raw = shard1_path.read_bytes()
+            (sub_shard / "big-00002-of-00002.gguf").write_bytes(b"X" * 2048)
+
+            cards, skipped = scan_models([root])
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(cards), 2)
+            by_size = sorted(cards, key=lambda c: c.file_size_bytes)
+            # Single GGUF skips mmproj-F16.gguf and records its byte size
+            self.assertEqual(by_size[0].file_size_bytes, len(raw))
+            self.assertEqual(by_size[0].mmproj_bytes, 4096)
+            # Sharded GGUF sums both shards and does not inherit mmproj
+            self.assertEqual(by_size[1].file_size_bytes, len(shard_raw) + 2048)
+            self.assertEqual(by_size[1].mmproj_bytes, 0)
+
+            # merge_cards + save_cards round-trip
+            existing = [
+                ModelCard(
+                    name="KeepMe",
+                    arch="dense",
+                    file_size_bytes=1000,
+                    total_params=1000,
+                    n_layers=1,
+                    n_heads_kv=1,
+                    head_dim_k=1,
+                    max_ctx=1024,
+                ),
+                ModelCard(
+                    name="Nested Demo",
+                    arch="dense",
+                    file_size_bytes=123,
+                    total_params=1000,
+                    n_layers=1,
+                    n_heads_kv=1,
+                    head_dim_k=1,
+                    max_ctx=1024,
+                ),
+            ]
+            merged, added, updated = merge_cards(existing, [by_size[0]])
+            self.assertEqual((added, updated, len(merged)), (0, 1, 2))
+            self.assertEqual([c.name for c in merged], ["KeepMe", "Nested Demo"])
+            self.assertEqual(merged[1].file_size_bytes, len(raw))
+            cat = Path(tmp) / "catalog.json"
+            save_cards(merged, cat)
+            reloaded = load_cards(cat)
+            self.assertEqual(len(reloaded), 2)
+            self.assertEqual(reloaded[1].mmproj_bytes, 4096)
+
+            # CLI --scan-models works without --rig
+            cli_cat = Path(tmp) / "cli_catalog.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--scan-models", str(root), "--catalog", str(cli_cat)])
+            self.assertEqual(rc, 0)
+            self.assertIn("Saved catalog:", buf.getvalue())
+            self.assertEqual(len(load_cards(cli_cat)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

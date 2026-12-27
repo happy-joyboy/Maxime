@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 import json
+import os
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Callable
 
 # Binary capacities (GiB/MiB/KiB) vs base-10 bandwidth/traffic (GB).
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 KIB = 1024
 GB = 10 ** 9
+
+DEFAULT_MODELS_PATH = Path.home() / ".config" / "maxime" / "models.json"
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 # Exact ggml bytes per element: q8_0 = 34B / 32, q4_0 = 18B / 32.
 KV_BYTES: dict[str, float] = {
@@ -195,18 +200,161 @@ def _load_json_cards(path: Path) -> list[ModelCard]:
     raise ValueError(f"Unsupported JSON structure in {path}")
 
 
+def _mmproj_size_in_dir(directory: Path) -> int:
+    total = 0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.is_file() and entry.suffix.lower() == ".gguf" and "mmproj" in entry.name.lower():
+            try:
+                total += os.path.getsize(entry)
+            except OSError:
+                pass
+    return total
+
+
+def _parse_local_gguf_group(files: list[Path]) -> ModelCard:
+    from .gguf_card import card_from_stream
+
+    ordered = sorted(files, key=lambda f: f.name)
+    file_size = sum(os.path.getsize(f) for f in ordered)
+    first = ordered[0]
+    match = _SHARD_RE.match(first.name)
+    stem = match.group(1) if match else first.stem
+    with first.open("rb") as fh:
+        card = card_from_stream(fh, file_size, stem)
+    if card.mmproj_bytes == 0:
+        card.mmproj_bytes = _mmproj_size_in_dir(first.parent)
+    return card
+
+
+def scan_models(
+    paths: list[str | Path],
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[list[ModelCard], list[tuple[str, str]]]:
+    """Recursively scan JSON/GGUF files or directories into ModelCards.
+
+    Skips mmproj*.gguf files (attaching their byte size to sibling models) and
+    groups multi-shard GGUF files by stem. Returns (cards, skipped).
+    """
+    json_files: list[Path] = []
+    gguf_groups: dict[tuple[Path, str], list[Path]] = {}
+    seen_json: set[Path] = set()
+    seen_gguf: set[Path] = set()
+    skipped: list[tuple[str, str]] = []
+
+    def _add_gguf(f: Path) -> None:
+        resolved = f.resolve()
+        if resolved in seen_gguf:
+            return
+        if "mmproj" in f.name.lower():
+            if log_fn:
+                log_fn(f"[scan] skip mmproj: {f}")
+            return
+        seen_gguf.add(resolved)
+        match = _SHARD_RE.match(f.name)
+        key = (f.parent.resolve(), match.group(1) if match else f.name)
+        gguf_groups.setdefault(key, []).append(f)
+
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            skipped.append((str(p), "Path not found"))
+            continue
+        if p.is_dir():
+            for entry in sorted(p.rglob("*")):
+                if not entry.is_file():
+                    continue
+                suffix = entry.suffix.lower()
+                if suffix == ".json":
+                    resolved = entry.resolve()
+                    if resolved not in seen_json:
+                        seen_json.add(resolved)
+                        json_files.append(entry)
+                elif suffix == ".gguf":
+                    _add_gguf(entry)
+        elif p.is_file():
+            suffix = p.suffix.lower()
+            if suffix == ".json":
+                resolved = p.resolve()
+                if resolved not in seen_json:
+                    seen_json.add(resolved)
+                    json_files.append(p)
+            elif suffix == ".gguf":
+                match = _SHARD_RE.match(p.name)
+                if match:
+                    stem = match.group(1)
+                    for sib in sorted(p.parent.glob("*.gguf")):
+                        sm = _SHARD_RE.match(sib.name)
+                        if sm and sm.group(1) == stem:
+                            _add_gguf(sib)
+                else:
+                    _add_gguf(p)
+            else:
+                skipped.append((str(p), f"Unsupported file type: {p.suffix or '(none)'}"))
+
+    cards: list[ModelCard] = []
+    for jf in json_files:
+        try:
+            loaded = _load_json_cards(jf)
+            cards.extend(loaded)
+            if log_fn:
+                log_fn(f"[scan] json {jf}: {len(loaded)} card(s)")
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            skipped.append((str(jf), str(exc)))
+            if log_fn:
+                log_fn(f"[scan] skipped {jf}: {exc}")
+
+    for (_parent, _key), files in sorted(gguf_groups.items(), key=lambda item: str(item[1][0])):
+        try:
+            card = _parse_local_gguf_group(files)
+            cards.append(card)
+            if log_fn:
+                shard_info = f" ({len(files)} shards)" if len(files) > 1 else ""
+                log_fn(f"[scan] gguf {files[0]}{shard_info} -> {card.name} [{card.arch}]")
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            skipped.append((str(files[0]), str(exc)))
+            if log_fn:
+                log_fn(f"[scan] skipped {files[0]}: {exc}")
+
+    return cards, skipped
+
+
+def merge_cards(
+    existing: list[ModelCard],
+    incoming: list[ModelCard],
+) -> tuple[list[ModelCard], int, int]:
+    """Merge incoming cards into existing by card.name, preserving order."""
+    merged = list(existing)
+    index = {c.name: i for i, c in enumerate(merged)}
+    added = 0
+    updated = 0
+    for card in incoming:
+        if card.name in index:
+            merged[index[card.name]] = card
+            updated += 1
+        else:
+            index[card.name] = len(merged)
+            merged.append(card)
+            added += 1
+    return merged, added, updated
+
+
+def save_cards(cards: list[ModelCard], path: str | Path = DEFAULT_MODELS_PATH) -> Path:
+    """Write ModelCards to a JSON catalog file."""
+    out = Path(path).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps([c.to_dict() for c in cards], indent=2) + "\n", encoding="utf-8")
+    return out
+
+
 def load_cards(path: str | Path) -> list[ModelCard]:
     """Load ModelCard(s) from a JSON file, GGUF file, or directory of both."""
     p = Path(path)
     if p.is_dir():
-        cards: list[ModelCard] = []
-        for entry in sorted(p.iterdir()):
-            if entry.suffix.lower() == ".json":
-                cards.extend(_load_json_cards(entry))
-            elif entry.suffix.lower() == ".gguf":
-                from .gguf_card import card_from_gguf
-
-                cards.append(card_from_gguf(entry))
+        cards, _skipped = scan_models([p])
         return cards
     if p.suffix.lower() == ".gguf":
         from .gguf_card import card_from_gguf

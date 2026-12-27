@@ -20,7 +20,7 @@ from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, S
 
 from . import __version__
 from .hf import cards_from_hf, search_hf_models
-from .schema import FitReport, ModelCard, Rig, load_cards
+from .schema import DEFAULT_MODELS_PATH, FitReport, ModelCard, Rig, load_cards
 from .solver import evaluate_model
 
 MIN_PAGE_SIZE = 15
@@ -749,9 +749,14 @@ def run_tui(
     ctx: int = 8192,
     kv: str = "q8_0/q8_0",
     debug: bool = False,
+    catalog_path: Path | None = None,
 ) -> int:
     """Launch the interactive Maxime Textual TUI."""
     initial_cards = list(cards) if cards else []
+    if not initial_cards:
+        cat = catalog_path or DEFAULT_MODELS_PATH
+        if cat.is_file():
+            initial_cards = load_cards(cat)
     if not initial_cards:
         sample = Path(__file__).with_name("examples") / "models.json"
         if sample.is_file():

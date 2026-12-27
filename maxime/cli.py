@@ -11,7 +11,17 @@ from . import __version__
 from .gguf_card import card_from_gguf
 from .hf import cards_from_hf, search_hf_models
 from .probe import DEFAULT_RIG_PATH, init_rig_interactive, probe_rig_with_notes
-from .schema import FitReport, ModelCard, Rig, load_cards, load_rig
+from .schema import (
+    DEFAULT_MODELS_PATH,
+    FitReport,
+    ModelCard,
+    Rig,
+    load_cards,
+    load_rig,
+    merge_cards,
+    save_cards,
+    scan_models,
+)
 from .solver import evaluate_model
 
 
@@ -31,6 +41,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Interactively probe hardware, prompt for bandwidths, and save rig JSON (default: {DEFAULT_RIG_PATH}).",
     )
     p.add_argument("--models", nargs="+", help="Path(s) to model card JSON file(s), GGUF(s), or director(ies).")
+    p.add_argument(
+        "--scan-models",
+        nargs="+",
+        metavar="PATH",
+        help="Scan GGUF/JSON file(s) or director(ies) recursively and save/merge them into the local model catalog.",
+    )
+    p.add_argument(
+        "--catalog",
+        metavar="PATH",
+        help=f"Path to saved local model catalog JSON (default: {DEFAULT_MODELS_PATH}).",
+    )
     p.add_argument("--from-gguf", help="Read a single GGUF file header directly.")
     p.add_argument("--hf", help="Evaluate GGUF quants (or config.json fallback) from a Hugging Face repo ID.")
     p.add_argument("--quant-filter", help="Substring filter for --hf GGUF quants (e.g. Q4_K_M, IQ4_XS).")
@@ -123,6 +144,34 @@ def _run(argv: list[str] | None = None) -> int:
                 print(f"{item['id'][:50]:<50} {item['downloads']:>10} {item['likes']:>6} {item['lastModified']:>10}")
         return 0
 
+    catalog_path = Path(args.catalog).expanduser() if args.catalog else None
+
+    if args.scan_models:
+        target_catalog = catalog_path or DEFAULT_MODELS_PATH
+        existing = load_cards(target_catalog) if target_catalog.is_file() else []
+        scanned, skipped = scan_models(args.scan_models, log_fn=log_fn)
+        merged, added, updated = merge_cards(existing, scanned)
+        saved = save_cards(merged, target_catalog)
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "catalog": str(saved),
+                        "added": added,
+                        "updated": updated,
+                        "total": len(merged),
+                        "skipped": [{"path": p, "reason": r} for p, r in skipped],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Saved catalog: {saved} (+{added} added, {updated} updated, {len(merged)} total)")
+            for path_str, reason in skipped:
+                print(f"  skipped {path_str}: {reason}", file=sys.stderr)
+        if not args.tui:
+            return 0
+
     probe_notes: list[str] = []
 
     if args.init_rig is not None:
@@ -164,6 +213,8 @@ def _run(argv: list[str] | None = None) -> int:
                 log_fn=log_fn,
             )
         )
+    if not cards and catalog_path and not args.scan_models:
+        cards.extend(load_cards(catalog_path))
 
     if args.tui:
         try:
@@ -175,7 +226,7 @@ def _run(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv, debug=args.debug)
+        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv, debug=args.debug, catalog_path=catalog_path)
 
     if not cards:
         if args.as_json:
