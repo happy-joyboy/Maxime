@@ -17,6 +17,19 @@ GB = 10 ** 9
 
 DEFAULT_MODELS_PATH = Path.home() / ".config" / "maxime" / "models.json"
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_IGNORE_DIR_JSON = {
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "added_tokens.json",
+    "special_tokens_map.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+    "chat_template.json",
+}
 
 # Exact ggml bytes per element: q8_0 = 34B / 32, q4_0 = 18B / 32.
 KV_BYTES: dict[str, float] = {
@@ -267,8 +280,13 @@ def scan_models(
             for entry in sorted(p.rglob("*")):
                 if not entry.is_file():
                     continue
+                if any(part.startswith(".") for part in entry.relative_to(p).parts):
+                    continue
                 suffix = entry.suffix.lower()
                 if suffix == ".json":
+                    lname = entry.name.lower()
+                    if lname in _IGNORE_DIR_JSON or lname.endswith(".index.json"):
+                        continue
                     resolved = entry.resolve()
                     if resolved not in seen_json:
                         seen_json.add(resolved)

@@ -173,6 +173,8 @@ def _run(argv: list[str] | None = None) -> int:
             return 0
 
     probe_notes: list[str] = []
+    rig_path: Path = Path(args.rig).expanduser() if args.rig else DEFAULT_RIG_PATH
+    open_rig_setup = False
 
     if args.init_rig is not None:
         out_path = None if args.init_rig == "__DEFAULT__" else Path(args.init_rig)
@@ -191,6 +193,9 @@ def _run(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         rig = load_rig(DEFAULT_RIG_PATH)
+    elif args.tui:
+        rig, probe_notes = probe_rig_with_notes()
+        open_rig_setup = True
     else:
         print(
             "Error: no saved rig found. Run 'python3 -m maxime --init-rig' or pass --rig <path> / --probe-rig",
@@ -226,7 +231,16 @@ def _run(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return run_tui(rig, cards or None, ctx=args.ctx, kv=args.kv, debug=args.debug, catalog_path=catalog_path)
+        return run_tui(
+            rig,
+            cards or None,
+            ctx=args.ctx,
+            kv=args.kv,
+            debug=args.debug,
+            catalog_path=catalog_path,
+            rig_path=rig_path,
+            open_rig_setup=open_rig_setup,
+        )
 
     if not cards:
         if args.as_json:

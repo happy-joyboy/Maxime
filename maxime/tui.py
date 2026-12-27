@@ -9,18 +9,36 @@ Launch with:
 from __future__ import annotations
 
 from datetime import datetime
+import json
+import math
 from pathlib import Path
+import time
 from typing import Any
 
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Header, Input, RichLog, Select, Static
 
 from . import __version__
 from .hf import cards_from_hf, search_hf_models
-from .schema import DEFAULT_MODELS_PATH, FitReport, ModelCard, Rig, load_cards
+from .probe import DEFAULT_RIG_PATH, probe_rig_with_notes
+from .schema import (
+    DEFAULT_MODELS_PATH,
+    GB,
+    GIB,
+    Device,
+    FitReport,
+    HostRAM,
+    ModelCard,
+    Rig,
+    load_cards,
+    merge_cards,
+    save_cards,
+    scan_models,
+)
 from .solver import evaluate_model
 
 MIN_PAGE_SIZE = 15
@@ -40,12 +58,21 @@ _TIER_BADGE = {
     "SWAP_OOM": "[bold red]OOM [/bold red]",
 }
 
+_BACKEND_OPTIONS = [
+    ("CUDA (NVIDIA)", "CUDA"),
+    ("ROCm/Vulkan (AMD/Intel)", "ROCm/Vulkan"),
+    ("Metal (Apple Silicon)", "Metal"),
+    ("Vulkan (Unified APU)", "Vulkan_Unified"),
+]
+
 _HELP_TEXT = """[bold]Maxime Controls & Where Things Go[/bold]
 
 [bold dim]TOOLBAR[/bold dim]
-  [cyan]Search input[/cyan]  Types a live filter in Local mode; press [bold]Enter[/bold] or [bold]Search HF[/bold] to query Hugging Face Hub.
+  [cyan]Search input[/cyan]  Types a live filter in Local mode; press [bold]Enter[/bold] or [bold]HF[/bold] to query Hugging Face Hub.
   [cyan]×[/cyan]             Clears the search/filter input.
-  [cyan]Search HF[/cyan]     Calls HF Hub API (/api/models?filter=gguf, limit 60) on a background thread.
+  [cyan]HF[/cyan]            Calls HF Hub API (/api/models?filter=gguf, limit 60) on a background thread.
+  [cyan]+ Model[/cyan]       Opens the local model scanner modal ([bold]a[/bold]) to add .gguf/.json or folders.
+  [cyan]Rig[/cyan]           Opens Hardware / Rig Setup ([bold]r[/bold]) with VRAM/RAM bandwidth hints & Re-Probe.
   [cyan]Debug[/cyan]         Toggles the live Debug Console at the bottom (same as [bold]d[/bold] or [bold]--debug[/bold]).
   [cyan]Sort / Tier[/cyan]   Sorts by Fit/Speed, Name, Downloads, Likes, or Newest; filters All / Zero / Runnable.
   [cyan]Ctx / KV[/cyan]      Re-runs solver math instantly for every visible model at the chosen context & KV quant.
@@ -56,8 +83,316 @@ _HELP_TEXT = """[bold]Maxime Controls & Where Things Go[/bold]
   [cyan]Inspect Quants[/cyan] Same as Enter — reads header once, derives sibling quants, caches by OID.
   [cyan]← Back / Esc[/cyan]  Blurs Search first; otherwise steps back: HF Quants → HF Repos → Local Models.
   [cyan]n / p[/cyan]         Next / Previous page (page size grows automatically with terminal height).
-  [cyan]? / d / q[/cyan]     Show this help / toggle Debug Console / quit.
+  [cyan]a / r / d / ? / q[/cyan] Add model / Rig setup / Debug Console / help / quit.
 """
+
+
+def _parse_float(raw: str, label: str, *, allow_zero: bool = False) -> float:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{label} is required.")
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a valid number.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite number.")
+    if allow_zero and val < 0:
+        raise ValueError(f"{label} must be >= 0.")
+    if not allow_zero and val <= 0:
+        raise ValueError(f"{label} must be > 0.")
+    return val
+
+
+def _backend_value_for_device(dev: Device | None) -> str:
+    if dev is None:
+        return "CUDA"
+    if dev.backend == "Metal":
+        return "Metal"
+    if dev.unified and "Vulkan" in dev.backend:
+        return "Vulkan_Unified"
+    if "ROCm" in dev.backend or "Vulkan" in dev.backend:
+        return "ROCm/Vulkan"
+    return "CUDA"
+
+
+class AddModelModal(ModalScreen[tuple[list[ModelCard], list[tuple[str, str]]] | None]):
+    """Modal dialog to scan a local .gguf/.json file or folder into the catalog."""
+
+    CSS = """
+    AddModelModal {
+        align: center middle;
+    }
+    #modal-dialog {
+        width: 72;
+        max-width: 96%;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #add-model-error {
+        height: 2;
+        margin-top: 1;
+        color: $error;
+    }
+    .modal-buttons {
+        height: 3;
+        margin-top: 1;
+        align: right middle;
+    }
+    .modal-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog"):
+            yield Static("[bold]Add Local Model(s)[/bold]")
+            yield Static(
+                "[dim]Paste a .gguf file, a .json card, or a models folder (scans subfolders & skips mmproj).[/dim]"
+            )
+            yield Input(placeholder="/path/to/model.gguf or /path/to/models_folder", id="add-model-path")
+            yield Static("", id="add-model-error")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Cancel", id="btn-modal-cancel")
+                yield Button("Scan & Add", id="btn-modal-scan", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#add-model-path", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _submit(self) -> None:
+        raw = self.query_one("#add-model-path", Input).value.strip()
+        err = self.query_one("#add-model-error", Static)
+        if not raw:
+            err.update("[red]Enter a file or folder path first.[/red]")
+            return
+        target = Path(raw).expanduser()
+        if not target.exists():
+            err.update(f"[red]Path not found: {target}[/red]")
+            return
+        cards, skipped = scan_models([target])
+        if not cards:
+            reason = f": {skipped[0][1]}" if skipped else ""
+            err.update(f"[red]No valid models found{reason}[/red]")
+            return
+        self.dismiss((cards, skipped))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "add-model-path":
+            self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "btn-modal-cancel":
+            self.dismiss(None)
+        elif event.button.id == "btn-modal-scan":
+            self._submit()
+
+
+class RigSetupModal(ModalScreen[Rig | None]):
+    """Guided hardware setup modal with explicit bandwidth search hints."""
+
+    CSS = """
+    RigSetupModal {
+        align: center middle;
+    }
+    #rig-dialog {
+        width: 82;
+        max-width: 96%;
+        height: 92%;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #rig-body {
+        height: 1fr;
+    }
+    .field-label {
+        margin-top: 1;
+    }
+    .field-hint {
+        color: $text-muted;
+    }
+    #rig-error {
+        height: 2;
+        margin-top: 1;
+    }
+    .modal-buttons {
+        height: 3;
+        margin-top: 1;
+        align: right middle;
+    }
+    .modal-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, rig: Rig, *, first_run: bool = False) -> None:
+        super().__init__()
+        self._base_rig = rig
+        self._first_run = first_run
+        self._extra_devices: list[Device] = list(rig.devices[1:])
+        self._gpu0: Device | None = rig.devices[0] if rig.devices else None
+
+    def compose(self) -> ComposeResult:
+        dev = self._gpu0
+        hr = self._base_rig.host_ram
+        with Vertical(id="rig-dialog"):
+            yield Static("[bold]Hardware / Rig Setup[/bold]")
+            if self._first_run:
+                yield Static(
+                    "[yellow]No saved rig found yet.[/yellow] "
+                    "[dim]Review the auto-probed values below, fill your memory bandwidths, then Save & Apply.[/dim]"
+                )
+            if self._extra_devices:
+                yield Static(
+                    f"[dim]Multi-GPU rig detected: editing GPU 0 here; {len(self._extra_devices)} extra GPU(s) preserved.[/dim]"
+                )
+            with VerticalScroll(id="rig-body"):
+                yield Static("Rig Name", classes="field-label")
+                yield Input(value=self._base_rig.name, id="rig-name")
+
+                yield Static("GPU Name", classes="field-label")
+                yield Static("[dim]Leave blank for CPU-only[/dim]", classes="field-hint")
+                yield Input(value=dev.name if dev else "", id="gpu-name")
+
+                yield Static("GPU Backend", classes="field-label")
+                yield Select(
+                    _BACKEND_OPTIONS,
+                    value=_backend_value_for_device(dev),
+                    allow_blank=False,
+                    id="gpu-backend",
+                )
+
+                yield Static("GPU VRAM Usable (GiB)", classes="field-label")
+                yield Static(
+                    "[dim]Free VRAM in GiB (e.g. 5.84 for 6 GB, 15.5 for 16 GB — check Task Manager / nvidia-smi / rocm-smi)[/dim]",
+                    classes="field-hint",
+                )
+                yield Input(value=f"{dev.usable_gib:g}" if dev else "0", id="gpu-vram")
+
+                yield Static("GPU Memory Bandwidth (GB/s)", classes="field-label")
+                yield Static(
+                    '[dim]Search "<GPU model> TechPowerUp memory bandwidth" (RTX 4050=192, RX 7800 XT=624, RTX 3090=936, M3 Max=400)[/dim]',
+                    classes="field-hint",
+                )
+                yield Input(value=f"{dev.bw_gbs:g}" if dev else "0", id="gpu-bw")
+
+                yield Static("GPU PCIe Bandwidth (GB/s)", classes="field-label")
+                yield Static(
+                    "[dim]Gen4 x8≈12, Gen4 x16≈24, Gen3 x16≈12 (ignored for Unified/Metal)[/dim]",
+                    classes="field-hint",
+                )
+                yield Input(value=f"{dev.pcie_bw_gbs:g}" if dev else "16", id="gpu-pcie")
+
+                yield Static("Host RAM Usable (GiB)", classes="field-label")
+                yield Static(
+                    "[dim]Total RAM minus ~2 GiB OS (e.g. 14 for 16 GB, 28 for 32 GB)[/dim]",
+                    classes="field-hint",
+                )
+                yield Input(value=f"{hr.usable_gib:g}", id="ram-usable")
+
+                yield Static("Host RAM Bandwidth (GB/s)", classes="field-label")
+                yield Static(
+                    '[dim]Search "<DDR4/DDR5 speed> dual channel bandwidth" (DDR4-3200≈38, DDR5-4800≈52, DDR5-5600≈64; single-channel≈half)[/dim]',
+                    classes="field-hint",
+                )
+                yield Input(value=f"{hr.bw_gbs:g}", id="ram-bw")
+
+            yield Static("", id="rig-error")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Cancel", id="btn-rig-cancel")
+                yield Button("Re-Probe", id="btn-rig-probe")
+                yield Button("Save & Apply", id="btn-rig-save", variant="primary")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _fill_from_rig(self, rig: Rig) -> None:
+        self._extra_devices = list(rig.devices[1:])
+        self._gpu0 = rig.devices[0] if rig.devices else None
+        dev = self._gpu0
+        self.query_one("#rig-name", Input).value = rig.name
+        self.query_one("#gpu-name", Input).value = dev.name if dev else ""
+        self.query_one("#gpu-backend", Select).value = _backend_value_for_device(dev)
+        self.query_one("#gpu-vram", Input).value = f"{dev.usable_gib:g}" if dev else "0"
+        self.query_one("#gpu-bw", Input).value = f"{dev.bw_gbs:g}" if dev else "0"
+        self.query_one("#gpu-pcie", Input).value = f"{dev.pcie_bw_gbs:g}" if dev else "16"
+        self.query_one("#ram-usable", Input).value = f"{rig.host_ram.usable_gib:g}"
+        self.query_one("#ram-bw", Input).value = f"{rig.host_ram.bw_gbs:g}"
+
+    def _save(self) -> None:
+        err = self.query_one("#rig-error", Static)
+        try:
+            rig_name = self.query_one("#rig-name", Input).value.strip()
+            if not rig_name:
+                raise ValueError("Rig Name is required.")
+            ram_usable = _parse_float(self.query_one("#ram-usable", Input).value, "Host RAM Usable (GiB)")
+            ram_bw = _parse_float(self.query_one("#ram-bw", Input).value, "Host RAM Bandwidth (GB/s)")
+
+            gpu_name = self.query_one("#gpu-name", Input).value.strip()
+            devices: list[Device] = []
+            if gpu_name:
+                raw_backend = str(self.query_one("#gpu-backend", Select).value)
+                unified = raw_backend in {"Metal", "Vulkan_Unified"}
+                backend = "Vulkan" if raw_backend == "Vulkan_Unified" else raw_backend
+                vram_gib = _parse_float(self.query_one("#gpu-vram", Input).value, "GPU VRAM Usable (GiB)")
+                gpu_bw = _parse_float(self.query_one("#gpu-bw", Input).value, "GPU Memory Bandwidth (GB/s)")
+                pcie_raw = self.query_one("#gpu-pcie", Input).value.strip()
+                gpu_pcie = gpu_bw if unified else _parse_float(pcie_raw or "16", "GPU PCIe Bandwidth (GB/s)")
+                prev = self._gpu0
+                devices.append(
+                    Device(
+                        name=gpu_name,
+                        backend=backend,
+                        total_gib=vram_gib,
+                        usable_gib=vram_gib,
+                        bw_gbs=gpu_bw,
+                        unified=unified,
+                        pcie_bw_gbs=gpu_pcie,
+                        reserved_gib=prev.reserved_gib if prev else 0.0,
+                        efficiency=prev.efficiency if prev else 0.80,
+                    )
+                )
+            devices.extend(self._extra_devices)
+
+            hr_prev = self._base_rig.host_ram
+            new_rig = Rig(
+                name=rig_name,
+                host_ram=HostRAM(
+                    total_gib=max(ram_usable + hr_prev.os_reserve_gib, ram_usable),
+                    usable_gib=ram_usable,
+                    bw_gbs=ram_bw,
+                    os_reserve_gib=hr_prev.os_reserve_gib,
+                    efficiency=hr_prev.efficiency,
+                ),
+                devices=devices,
+            )
+        except ValueError as exc:
+            err.update(f"[red]{exc}[/red]")
+            return
+        self.dismiss(new_rig)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "btn-rig-cancel":
+            self.dismiss(None)
+        elif bid == "btn-rig-probe":
+            probed, notes = probe_rig_with_notes()
+            self._fill_from_rig(probed)
+            note_txt = " | ".join(notes[:2]) if notes else "Auto-probed hardware values loaded."
+            self.query_one("#rig-error", Static).update(f"[cyan]{note_txt}[/cyan]")
+        elif bid == "btn-rig-save":
+            self._save()
 
 
 def _bar(used: float, total: float, width: int = 18, color: str = "green") -> str:
@@ -92,18 +427,83 @@ def _tier_rank(tier: str) -> int:
     return {"ZERO_OFFLOAD": 0, "SAFE_HYBRID": 1, "SWAP_OOM": 2}.get(tier, 3)
 
 
-def _format_report_detail(rig: Rig, r: FitReport) -> str:
+def _fmt_params(val: int | None) -> str:
+    if not val or val <= 0:
+        return ""
+    if val >= 1_000_000_000:
+        return f"{val / 1e9:.1f}B"
+    if val >= 1_000_000:
+        return f"{val / 1e6:.0f}M"
+    return str(val)
+
+
+def _format_verdict(r: FitReport) -> str:
+    if r.tier == "ZERO_OFFLOAD":
+        return (
+            f"[bold green]✓ Fits 100% in VRAM[/bold green] "
+            f"[dim]({r.vram_headroom_gib:.2f} GiB free · max zero ctx {r.max_ctx_zero_offload:,})[/dim]"
+        )
+    if r.tier == "SAFE_HYBRID":
+        extra = (
+            f" · ≤{r.max_ctx_zero_offload:,} for 100% VRAM"
+            if r.max_ctx_zero_offload > 0
+            else ""
+        )
+        return (
+            f"[bold yellow]~ Hybrid GPU + RAM[/bold yellow] "
+            f"[dim]({r.ram_spill_gib:.2f} GiB in RAM · max hyb ctx {r.max_ctx_hybrid:,}{extra})[/dim]"
+        )
+    shortage = f" by {abs(r.ram_headroom_gib):.2f} GiB" if r.ram_headroom_gib < 0 else ""
+    if r.max_ctx_hybrid > 0:
+        advice = f"Lower ctx to ≤{r.max_ctx_hybrid:,} for SAFE_HYBRID"
+    else:
+        advice = "Needs smaller quant or more RAM/VRAM"
+    return f"[bold red]✗ Exceeds {r.bottleneck}{shortage}[/bold red] [dim]— {advice}[/dim]"
+
+
+def _rig_bw_summary(rig: Rig) -> str:
+    parts = [f"{d.backend} {d.bw_gbs:g} GB/s ×{d.efficiency:.2f}" for d in rig.devices[:2]]
+    parts.append(f"RAM {rig.host_ram.bw_gbs:g} GB/s ×{rig.host_ram.efficiency:.2f}")
+    return " · ".join(parts)
+
+
+def _format_report_detail(rig: Rig, r: FitReport, card: ModelCard | None = None) -> str:
     badge = _TIER_BADGE.get(r.tier, r.tier)
     gpu_cap = sum(max(0.0, d.usable_gib - d.reserved_gib) for d in rig.devices)
     gpu_used = sum(a.get("used_gib", 0.0) for a in r.gpu_allocations)
     ram_used = max(0.0, rig.host_ram.usable_gib - r.ram_headroom_gib)
 
+    meta_parts = [f"{badge}", f"[cyan]{r.arch}[/cyan]", f"[dim]KV {r.kv_quant}[/dim]"]
+    if card is not None and card.quant and card.quant != "unknown":
+        meta_parts.append(f"[dim]{card.quant}[/dim]")
     lines = [
         f"[bold]{r.model_name}[/bold]",
-        f"{badge}  ·  [cyan]{r.arch}[/cyan]  ·  [dim]KV {r.kv_quant}[/dim]",
-        "",
-        "[bold dim]MEMORY BUDGET[/bold dim]",
+        "  ·  ".join(meta_parts),
     ]
+    if card is not None:
+        size_gb = card.file_size_bytes / GB
+        size_gib = card.file_size_bytes / GIB
+        size_bits = [f"{size_gb:.2f} GB ({size_gib:.2f} GiB)"]
+        if card.active_params and card.total_params and card.active_params < card.total_params:
+            size_bits.append(f"{_fmt_params(card.active_params)} / {_fmt_params(card.total_params)} active")
+        elif card.total_params:
+            size_bits.append(f"{_fmt_params(card.total_params)} params")
+        lines.append(f"[dim]{' · '.join(size_bits)}[/dim]")
+
+    ctx_drop = ""
+    if r.est_tps_d0 > 0:
+        delta_pct = (r.est_tps - r.est_tps_d0) / r.est_tps_d0 * 100.0
+        if abs(delta_pct) >= 0.5:
+            ctx_drop = f" [dim]({delta_pct:+.0f}% vs D0)[/dim]"
+
+    lines.extend(
+        [
+            "",
+            _format_verdict(r),
+            "",
+            "[bold dim]MEMORY BUDGET[/bold dim]",
+        ]
+    )
     if gpu_cap > 0:
         lines.append(f"  VRAM  {_bar(gpu_used, gpu_cap)}")
         lines.append(f"        [dim]{gpu_used:.2f} / {gpu_cap:.2f} GiB[/dim]")
@@ -121,10 +521,11 @@ def _format_report_detail(rig: Rig, r: FitReport) -> str:
             "",
             "[bold dim]PERFORMANCE (ROOFLINE CEILING)[/bold dim]",
             f"  Speed D0:     [bold]{r.est_tps_d0:.1f} t/s[/bold]  [dim](theo {r.theo_tps_d0:.1f})[/dim]",
-            f"  Speed @Ctx:   [bold]{r.est_tps:.1f} t/s[/bold]  [dim](theo {r.theo_tps:.1f})[/dim]",
+            f"  Speed @Ctx:   [bold]{r.est_tps:.1f} t/s[/bold]{ctx_drop}  [dim](theo {r.theo_tps:.1f})[/dim]",
             f"  Max Ctx Zero: [green]{r.max_ctx_zero_offload:,}[/green]",
             f"  Max Ctx Hyb:  [yellow]{r.max_ctx_hybrid:,}[/yellow]",
             f"  Bottleneck:   [bold]{r.bottleneck}[/bold]",
+            f"  Rig:          [dim]{_rig_bw_summary(rig)}[/dim]",
         ]
     )
     if r.warnings:
@@ -186,8 +587,18 @@ class MaximeApp(App[int]):
         margin-right: 1;
     }
     #btn-hf {
-        min-width: 12;
-        width: 12;
+        min-width: 6;
+        width: 6;
+        margin-right: 1;
+    }
+    #btn-add-model {
+        min-width: 11;
+        width: 11;
+        margin-right: 1;
+    }
+    #btn-rig {
+        min-width: 7;
+        width: 7;
         margin-right: 1;
     }
     #btn-debug {
@@ -270,6 +681,8 @@ class MaximeApp(App[int]):
 
     BINDINGS = [
         Binding("/", "focus_search", "Search"),
+        Binding("a", "open_add_model", "Add"),
+        Binding("r", "open_rig_setup", "Rig"),
         Binding("s", "cycle_sort", "Sort"),
         Binding("f", "cycle_tier", "Filter"),
         Binding("c", "cycle_ctx", "Ctx"),
@@ -289,9 +702,15 @@ class MaximeApp(App[int]):
         ctx: int = 8192,
         kv: str = "q8_0/q8_0",
         debug: bool = False,
+        catalog_path: Path | None = None,
+        rig_path: Path | None = None,
+        open_rig_setup: bool = False,
     ) -> None:
         super().__init__()
         self.rig = rig
+        self.catalog_path = catalog_path
+        self.rig_path = rig_path
+        self.open_rig_setup = open_rig_setup
         self.sub_title = _rig_summary(rig)
         self.ctx = ctx if any(v == ctx for _, v in _CTX_OPTIONS) else 8192
         self.kv = kv if any(v == kv for _, v in _KV_OPTIONS) else "q8_0/q8_0"
@@ -310,6 +729,12 @@ class MaximeApp(App[int]):
         self.hf_quants: list[ModelCard] = []
         self.active_repo_id: str = ""
         self._busy = False
+        self._ui_ready = False
+        self._eval_cache_key: tuple[str, int, int, str] | None = None
+        self._eval_cache: list[tuple[ModelCard, FitReport]] = []
+        self._table_schema: tuple[str, int] | None = None
+        self._last_detail_key: tuple[str, str, int, str] | None = None
+        self._visible_pairs: list[tuple[ModelCard, FitReport]] = []
         self._visible_reports: list[FitReport] = []
         self._visible_repos: list[dict[str, Any]] = []
         self._selected_report: FitReport | None = None
@@ -320,7 +745,9 @@ class MaximeApp(App[int]):
         with Horizontal(id="toolbar-top"):
             yield Input(placeholder="Filter local or search HF... [/]", id="search")
             yield Button("×", id="btn-clear", variant="default")
-            yield Button("Search HF", id="btn-hf", variant="primary")
+            yield Button("HF", id="btn-hf", variant="primary")
+            yield Button("+ Model", id="btn-add-model", variant="success")
+            yield Button("Rig", id="btn-rig", variant="default")
             yield Button("Debug", id="btn-debug", variant="warning" if self.debug_enabled else "default")
         with Horizontal(id="toolbar-filters"):
             yield Select(_SORT_OPTIONS, value=self.sort_mode, allow_blank=False, id="sort-select", classes="ctl")
@@ -373,6 +800,9 @@ class MaximeApp(App[int]):
         left_w = width if width < 100 else int(width * 0.60)
         return page_size, max(24, left_w - 6)
 
+    def _mark_ui_ready(self) -> None:
+        self._ui_ready = True
+
     def on_mount(self) -> None:
         self._apply_responsive_layout(self.size.width)
         self.page_size, _ = self._compute_layout_metrics()
@@ -383,6 +813,9 @@ class MaximeApp(App[int]):
         )
         self._refresh_table()
         self.query_one("#table", DataTable).focus()
+        self.call_after_refresh(self._mark_ui_ready)
+        if self.open_rig_setup:
+            self.call_after_refresh(lambda: self.action_open_rig_setup(first_run=True))
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.width)
@@ -390,7 +823,8 @@ class MaximeApp(App[int]):
         if new_ps != self.page_size:
             self.page_size = new_ps
             self._log(f"Resize {event.size.width}x{event.size.height} -> page_size={self.page_size}")
-        self._refresh_table()
+        if self._ui_ready:
+            self._refresh_table()
 
     def _apply_responsive_layout(self, width: int) -> None:
         main = self.query_one("#main")
@@ -406,19 +840,26 @@ class MaximeApp(App[int]):
         self.query_one("#status-line", Static).update(text)
 
     def _refresh_table(self) -> None:
+        t0 = time.perf_counter()
         table = self.query_one("#table", DataTable)
-        table.clear(columns=True)
         self.page_size, left_inner = self._compute_layout_metrics()
 
         if self.mode == "hf_repos":
+            repo_w = max(28, left_inner - 30)
+            new_schema = ("hf_repos", repo_w)
+            if self._table_schema != new_schema:
+                table.clear(columns=True)
+                table.add_columns("Repo ID", "Downloads", "Likes", "Updated")
+                self._table_schema = new_schema
+            else:
+                table.clear(columns=False)
             repos = list(self.hf_repos)
             total_pages = max(1, (len(repos) + self.page_size - 1) // self.page_size)
             self.page = max(0, min(self.page, total_pages - 1))
             start = self.page * self.page_size
             self._visible_repos = repos[start : start + self.page_size]
+            self._visible_pairs = []
             self._visible_reports = []
-            repo_w = max(28, left_inner - 30)
-            table.add_columns("Repo ID", "Downloads", "Likes", "Updated")
             for item in self._visible_repos:
                 table.add_row(
                     str(item.get("id", ""))[:repo_w],
@@ -433,57 +874,98 @@ class MaximeApp(App[int]):
             self.query_one("#btn-prev", Button).disabled = self.page == 0
             self.query_one("#btn-next", Button).disabled = self.page >= total_pages - 1
             if self._visible_repos:
-                self._show_repo(0)
+                self._show_repo(0, force=True)
             else:
                 self._clear_detail("No Hugging Face repos matched.")
+            render_ms = (time.perf_counter() - t0) * 1000.0
+            self._log(f"Refresh HF repos: {len(self._visible_repos)}/{len(repos)} shown · render={render_ms:.1f}ms")
             return
 
         cards = self._active_cards()
+        cache_key = (self.mode, id(cards), self.ctx, self.kv)
+        if self._eval_cache_key != cache_key:
+            te0 = time.perf_counter()
+            self._eval_cache = [
+                (c, evaluate_model(self.rig, c, ctx_target=self.ctx, kv_quant=self.kv))
+                for c in cards
+            ]
+            self._eval_cache_key = cache_key
+            eval_ms = (time.perf_counter() - te0) * 1000.0
+            cached = False
+        else:
+            eval_ms = 0.0
+            cached = True
+
+        pairs = self._eval_cache
         if self.mode == "models" and self.search_text:
             q = self.search_text.lower()
-            cards = [c for c in cards if q in c.name.lower() or q in c.arch.lower() or q in c.quant.lower()]
+            pairs = [
+                (c, r)
+                for c, r in pairs
+                if q in c.name.lower() or q in c.arch.lower() or q in c.quant.lower()
+            ]
 
-        reports = [evaluate_model(self.rig, c, ctx_target=self.ctx, kv_quant=self.kv) for c in cards]
         if self.tier_filter == "zero":
-            reports = [r for r in reports if r.tier == "ZERO_OFFLOAD"]
+            pairs = [(c, r) for c, r in pairs if r.tier == "ZERO_OFFLOAD"]
         elif self.tier_filter == "runnable":
-            reports = [r for r in reports if r.tier in ("ZERO_OFFLOAD", "SAFE_HYBRID")]
+            pairs = [(c, r) for c, r in pairs if r.tier in ("ZERO_OFFLOAD", "SAFE_HYBRID")]
 
         if self.sort_mode == "fit":
-            reports.sort(key=lambda r: (_tier_rank(r.tier), -r.est_tps))
+            pairs = sorted(pairs, key=lambda pair: (_tier_rank(pair[1].tier), -pair[1].est_tps))
         else:
-            reports.sort(key=lambda r: r.model_name.lower())
+            pairs = sorted(pairs, key=lambda pair: pair[1].model_name.lower())
 
-        total_pages = max(1, (len(reports) + self.page_size - 1) // self.page_size)
+        total_pages = max(1, (len(pairs) + self.page_size - 1) // self.page_size)
         self.page = max(0, min(self.page, total_pages - 1))
         start = self.page * self.page_size
-        self._visible_reports = reports[start : start + self.page_size]
+        self._visible_pairs = pairs[start : start + self.page_size]
+        self._visible_reports = [r for _, r in self._visible_pairs]
         self._visible_repos = []
 
         model_w = max(24, left_inner - 36)
-        table.add_columns("Tier", "Model", "Arch", "D0", "Ctx", "Max0")
-        for r in self._visible_reports:
+        new_schema = ("models", model_w)
+        if self._table_schema != new_schema:
+            table.clear(columns=True)
+            table.add_columns("Tier", "Model", "Arch", "D0 t/s", "@Ctx", "MaxCtx")
+            self._table_schema = new_schema
+        else:
+            table.clear(columns=False)
+
+        for _, r in self._visible_pairs:
             badge = _TIER_BADGE.get(r.tier, r.tier)
+            if r.max_ctx_zero_offload > 0:
+                max_ctx_txt = _fmt_ctx(r.max_ctx_zero_offload)
+            elif r.max_ctx_hybrid > 0:
+                max_ctx_txt = f"[yellow]H:{_fmt_ctx(r.max_ctx_hybrid)}[/yellow]"
+            else:
+                max_ctx_txt = "0"
             table.add_row(
                 badge,
                 r.model_name[:model_w],
                 r.arch[:13],
                 f"{r.est_tps_d0:.1f}",
                 f"{r.est_tps:.1f}",
-                _fmt_ctx(r.max_ctx_zero_offload),
+                max_ctx_txt,
             )
 
         src = f"HF: {self.active_repo_id}" if self.mode == "hf_quants" else "Local"
         self._set_status(
-            f"{src} · {len(reports)} model(s) · {self.page_size}/page · ctx={self.ctx:,} · kv={self.kv}"
+            f"{src} · {len(pairs)} model(s) · {self.page_size}/page · ctx={self.ctx:,} · kv={self.kv}"
         )
         self.query_one("#page-label", Static).update(f"Page {self.page + 1}/{total_pages}")
         self.query_one("#btn-prev", Button).disabled = self.page == 0
         self.query_one("#btn-next", Button).disabled = self.page >= total_pages - 1
-        if self._visible_reports:
-            self._show_report(0)
+        if self._visible_pairs:
+            self._show_report(0, force=True)
         else:
             self._clear_detail("No models match the current filter.")
+
+        render_ms = (time.perf_counter() - t0) * 1000.0
+        state_lbl = "cached" if cached else "fresh"
+        self._log(
+            f"Refresh {src}: {len(self._visible_pairs)}/{len(pairs)} models · "
+            f"eval={eval_ms:.1f}ms ({state_lbl}) · render={render_ms:.1f}ms"
+        )
 
     def _sync_back_button(self) -> None:
         btn = self.query_one("#btn-back", Button)
@@ -495,22 +977,31 @@ class MaximeApp(App[int]):
     def _clear_detail(self, msg: str) -> None:
         self._selected_report = None
         self._selected_repo = None
+        self._last_detail_key = None
         self.query_one("#detail", Static).update(msg)
         self.query_one("#btn-inspect", Button).add_class("hidden")
         self._sync_back_button()
 
-    def _show_report(self, row_idx: int) -> None:
-        if 0 <= row_idx < len(self._visible_reports):
-            rep = self._visible_reports[row_idx]
+    def _show_report(self, row_idx: int, force: bool = False) -> None:
+        if 0 <= row_idx < len(self._visible_pairs):
+            card, rep = self._visible_pairs[row_idx]
+            detail_key = (self.mode, rep.model_name, rep.ctx_target, rep.kv_quant)
+            if not force and detail_key == self._last_detail_key:
+                return
+            self._last_detail_key = detail_key
             self._selected_report = rep
             self._selected_repo = None
-            self.query_one("#detail", Static).update(_format_report_detail(self.rig, rep))
+            self.query_one("#detail", Static).update(_format_report_detail(self.rig, rep, card=card))
             self.query_one("#btn-inspect", Button).add_class("hidden")
             self._sync_back_button()
 
-    def _show_repo(self, row_idx: int) -> None:
+    def _show_repo(self, row_idx: int, force: bool = False) -> None:
         if 0 <= row_idx < len(self._visible_repos):
             item = self._visible_repos[row_idx]
+            detail_key = ("hf_repos", str(item.get("id", "")), 0, "")
+            if not force and detail_key == self._last_detail_key:
+                return
+            self._last_detail_key = detail_key
             self._selected_repo = item
             self._selected_report = None
             self.query_one("#detail", Static).update(_format_repo_detail(item))
@@ -535,10 +1026,13 @@ class MaximeApp(App[int]):
             self._show_report(event.cursor_row)
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if not self.is_mounted:
+        if not self._ui_ready:
             return
         if event.input.id == "search" and self.mode == "models":
-            self.search_text = event.value.strip()
+            new_q = event.value.strip()
+            if new_q == self.search_text:
+                return
+            self.search_text = new_q
             self.page = 0
             self._refresh_table()
 
@@ -550,25 +1044,39 @@ class MaximeApp(App[int]):
                 self._start_search(q)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if not self.is_mounted or event.value == Select.BLANK:
+        if not self._ui_ready or event.value == Select.BLANK:
             return
         sid = event.select.id
-        self._log(f"SelectChanged {sid} -> {event.value}")
         if sid == "ctx-select":
-            self.ctx = int(event.value)
+            val = int(event.value)
+            if val == self.ctx:
+                return
+            self.ctx = val
         elif sid == "kv-select":
-            self.kv = str(event.value)
+            val_s = str(event.value)
+            if val_s == self.kv:
+                return
+            self.kv = val_s
         elif sid == "tier-select":
-            self.tier_filter = str(event.value)
+            val_s = str(event.value)
+            if val_s == self.tier_filter:
+                return
+            self.tier_filter = val_s
             self.page = 0
         elif sid == "sort-select":
-            self.sort_mode = str(event.value)
+            val_s = str(event.value)
+            if val_s == self.sort_mode:
+                return
+            self.sort_mode = val_s
             if self.mode == "hf_repos" and self.hf_query and self.sort_mode in ("downloads", "likes", "lastModified"):
+                self._log(f"SelectChanged {sid} -> {event.value}")
                 self._start_search(self.hf_query)
                 return
+        self._log(f"SelectChanged {sid} -> {event.value}")
         self._refresh_table()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
         bid = event.button.id
         self._log(f"ButtonPressed {bid} (mode={self.mode})")
         if bid == "btn-clear":
@@ -579,6 +1087,10 @@ class MaximeApp(App[int]):
         elif bid == "btn-hf":
             q = self.query_one("#search", Input).value.strip() or "qwen"
             self._start_search(q)
+        elif bid == "btn-add-model":
+            self.action_open_add_model()
+        elif bid == "btn-rig":
+            self.action_open_rig_setup()
         elif bid == "btn-debug":
             self.action_toggle_debug()
         elif bid == "btn-prev":
@@ -682,6 +1194,57 @@ class MaximeApp(App[int]):
         self._log("Action: focus_search")
         self.query_one("#search", Input).focus()
 
+    def action_open_add_model(self) -> None:
+        self._log("Action: open_add_model")
+        self.push_screen(AddModelModal(), self._on_models_added)
+
+    def _on_models_added(self, result: tuple[list[ModelCard], list[tuple[str, str]]] | None) -> None:
+        if not result:
+            self._log("AddModelModal cancelled")
+            return
+        scanned, skipped = result
+        merged, added, updated = merge_cards(self.local_cards, scanned)
+        self.local_cards = merged
+        target_catalog = self.catalog_path or DEFAULT_MODELS_PATH
+        try:
+            save_cards(merged, target_catalog)
+            saved_msg = f"saved to {target_catalog}"
+        except OSError as exc:
+            saved_msg = f"catalog write failed: {exc}"
+        self._eval_cache_key = None
+        self._last_detail_key = None
+        self.mode = "models"
+        self.page = 0
+        self._refresh_table()
+        skip_note = f", {len(skipped)} skipped" if skipped else ""
+        msg = f"Models: +{added} added, {updated} updated ({len(merged)} total{skip_note}) · {saved_msg}"
+        self._set_status(msg)
+        self._log(msg)
+
+    def action_open_rig_setup(self, *, first_run: bool = False) -> None:
+        self._log(f"Action: open_rig_setup (first_run={first_run})")
+        self.push_screen(RigSetupModal(self.rig, first_run=first_run), self._on_rig_saved)
+
+    def _on_rig_saved(self, new_rig: Rig | None) -> None:
+        if new_rig is None:
+            self._log("RigSetupModal cancelled")
+            return
+        target_rig = self.rig_path or DEFAULT_RIG_PATH
+        try:
+            target_rig.parent.mkdir(parents=True, exist_ok=True)
+            target_rig.write_text(json.dumps(new_rig.to_dict(), indent=2) + "\n", encoding="utf-8")
+            saved_msg = f"saved to {target_rig}"
+        except OSError as exc:
+            saved_msg = f"rig write failed: {exc}"
+        self.rig = new_rig
+        self.sub_title = _rig_summary(new_rig)
+        self._eval_cache_key = None
+        self._last_detail_key = None
+        self._refresh_table()
+        msg = f"Rig updated: {new_rig.name} · {saved_msg}"
+        self._set_status(msg)
+        self._log(msg)
+
     def action_cycle_sort(self) -> None:
         self._cycle_select("#sort-select", _SORT_OPTIONS)
 
@@ -750,6 +1313,8 @@ def run_tui(
     kv: str = "q8_0/q8_0",
     debug: bool = False,
     catalog_path: Path | None = None,
+    rig_path: Path | None = None,
+    open_rig_setup: bool = False,
 ) -> int:
     """Launch the interactive Maxime Textual TUI."""
     initial_cards = list(cards) if cards else []
@@ -761,6 +1326,15 @@ def run_tui(
         sample = Path(__file__).with_name("examples") / "models.json"
         if sample.is_file():
             initial_cards = load_cards(sample)
-    app = MaximeApp(rig=rig, cards=initial_cards, ctx=ctx, kv=kv, debug=debug)
+    app = MaximeApp(
+        rig=rig,
+        cards=initial_cards,
+        ctx=ctx,
+        kv=kv,
+        debug=debug,
+        catalog_path=catalog_path,
+        rig_path=rig_path,
+        open_rig_setup=open_rig_setup,
+    )
     result = app.run()
     return int(result or 0)
