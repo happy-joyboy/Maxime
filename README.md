@@ -9,25 +9,46 @@ A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM 
 
 ---
 
-## Real-Hardware Showcase (RTX 4050 6 GB + 16 GB DDR5-4800)
+## Real-Hardware Showcase & Validation Benchmarks (RTX 4050 6 GB + 16 GB DDR5-4800)
 
-Measured on a Lenovo IdeaPad Pro / Legion 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s` GDDR6, `14.81 GiB` usable DDR5-4800 @ `51.5 GB/s`, `ctx=8192`, `kv=q8_0/q4_0`) vs real `llama.cpp` (`-fa on`, CUDA `sm_89`):
+Validated on **2026-12-27** on a Lenovo IdeaPad 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s ×0.90`, `2×8 GiB` DDR5-4800 @ `51.5 GB/s ×0.95`, `reserved_gib=0.25`) vs live `llama.cpp` / `llama-swap` telemetry (`scorecard_latest.json`) and **Tuna** tuned winners — **zero hardcoded model lookup tables**:
 
-| Model | Arch | Tier | W (GiB) | MaxCtx0 / MaxCtxH | Maxime D0 / @8K | Measured `llama.cpp` | Notes |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Qwen2.5-Coder-7B-Instruct** (`Q4_K_M`) | `dense` | `ZERO_OFFLOAD` | 4.36 | 32,768 / 32,768 | **39.5 / 37.8** t/s | **40.8** t/s | Classic dense baseline |
-| **Gemma-4-E4B-it** (`Q4_K_M`) | `swa` | `ZERO_OFFLOAD` | 4.63 | 94,648 / 131,072 | **57.9 / 56.7** t/s | **51.4** t/s | Sliding-window KV cuts VRAM use |
-| **Qwen3.5-9B** (`IQ4_XS`) | `hybrid_linear` | `ZERO_OFFLOAD` | 5.12 | 15,465 / 262,144 | **34.1 / 33.1** t/s | **37.1** t/s | Constant SSM state + sparse attn |
-| **Qwen3.5-2B** (`Q4_K_M`) | `hybrid_linear` | `ZERO_OFFLOAD` | 1.19 | 262,144 / 262,144 | **131.1 / 125.4** t/s | **124.6** t/s | Dispatch-bound warning (`<1.5 GB/tok`) |
-| **Nanbeige4.3-3B-Aegis-SecOps** (`Q6_K`) | `looped` | `ZERO_OFFLOAD` | 3.19 | 30,207 / 190,360 | **28.7 / 26.1** t/s | **31.5** t/s | Looped depth multiplies active bytes |
-| **LFM2.5-8B-A1B** (`Q4_K_M`) | `moe` | `ZERO_OFFLOAD` | 4.80 | 92,168 / 128,000 | **160.7 / 154.8** t/s | **154.8** t/s | 100% VRAM MoE (dispatch-bound warning) |
-| **Ling-3.0-tiny** (`Q4_K_M`) | `moe` (MLA) | `ZERO_OFFLOAD` | 4.49 | 131,072 / 131,072 | **228.1 / 220.3** t/s | **166.2** t/s | `<1.5 GB/tok` kernel-launch ceiling flagged |
-| **gpt-oss-20b** (`MXFP4`) | `moe` (SWA) | `SAFE_HYBRID` | 11.28 | 0 / 131,072 | **32.5 / 32.0** t/s | **32.8** t/s | Static offload (`-ot exps=CPU`) |
-| **LFM2.5-24B-A2B** (`i1-IQ4_XS`) | `moe` | `SAFE_HYBRID` | 11.96 | 0 / 131,072 | **48.4 / 47.5** t/s | **36.6** t/s | Tiny active routed traffic (flagged) |
-| **Qwen3-Coder-30B-A3B** (`UD-Q3_K_XL`) | `moe` | `SAFE_HYBRID` | 12.86 | 0 / 89,044 | **39.8 / 37.0** t/s | **24.0** base / **34.9** tuned | Offloaded MoE sync penalty modeled |
-| **Qwen3.6-35B-A3B** (`UD-IQ3_XXS`) | `moe` | `SAFE_HYBRID` | 12.30 | 0 / 262,144 | **43.6 / 42.2** t/s | **25.3** base / **39.5** tuned | 30 DeltaNet + 10 attn hybrid MoE |
+- **20 standard `CUDA0` models (no `<1.5 GB/tok` dispatch warning):** **2.8% median absolute error** (`4.2%` mean, `10.5%` max) — **14/20 within ±5%**, **18/20 within ±10%**, **20/20 within ±10.6%**.
+- **All 25 unique runnable `CUDA0` models (incl. auto-flagged `<1.5 GB/tok` MoEs):** **16/25 within ±5%**, **23/25 within ±10.6%**. The only 2 outliers (`Granite-4.0-H-Tiny` `+26.5%`, `Ling-3.0-tiny` `+37.1%`) are both **automatically flagged** by Maxime's `<1.5 GB/tok` kernel-launch/dispatch overhead warning.
+- **Offloaded MoE Tuna winners:** `LFM2.5-24B-A2B-Heretic` (`46.0` vs `45.8 t/s`, **`+0.4%`**) and `Qwen3.6-35B-A3B` (`40.5` vs `39.5 t/s`, **`+2.6%`**).
+
+| Model | Arch | Ctx / KV | Maxime Tier | Maxime `D0` | Real `D0` (Hardware / Tuna) | Error | Notes |
+| :--- | :--- | :---: | :--- | ---: | ---: | :---: | :--- |
+| **Qwen3.5-4B** (`Q6_K`) | `hybrid_linear` | `32K q8/q4` | `ZERO_OFFLOAD` | **47.6** t/s | **47.6** t/s | **`+0.1%`** | Gated DeltaNet |
+| **LFM2.5-24B-A2B-Heretic** (`IQ4_XS`) | `moe` (CPU+GPU) | `64K q8/q4` | `SAFE_HYBRID` | **46.0** t/s | **45.8** t/s *(Tuna)* | **`+0.4%`** | `--n-cpu-moe 27` (`34.8` pre-Tuna) |
+| **Qwen2.5-Coder-3B** (`Q6_K`) | `dense` | `16K q8/q8` | `ZERO_OFFLOAD` | **68.1** t/s | **67.7** t/s | **`+0.5%`** | Dense 3B |
+| **Qwensploit-V2-4B** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q4` | `ZERO_OFFLOAD` | **59.9** t/s | **59.3** t/s | **`+1.0%`** | Verified `131K` zero-offload |
+| **Qwen3-4B-Thinking-2507** (`Q8_0`) | `dense` | `16K q8/q4` | `ZERO_OFFLOAD` | **40.4** t/s | **39.8** t/s | **`+1.4%`** | Dense 4B `Q8_0` |
+| **Phi-4-mini-instruct** (`Q6_K`) | `swa` | `32K q8/q4` | `ZERO_OFFLOAD` | **54.8** t/s | **55.6** t/s | **`-1.5%`** | SWA |
+| **Ministral-3-3B** (`Q6_K`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **61.2** t/s | **60.2** t/s | **`+1.7%`** | Dense 3B |
+| **DeepSeek-R1-Qwen3-8B** (`IQ4_XS`) | `dense` | `16K q8/q4` | `ZERO_OFFLOAD` | **40.8** t/s | **41.6** t/s | **`-1.8%`** | Dense 8B |
+| **DeepHat-V1-7B** (`Q4_K_M`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **39.5** t/s | **40.4** t/s | **`-2.3%`** | Dense 7B |
+| **Qwen3.6-35B-A3B** (`UD-IQ3_XXS`) | `moe` (CPU+GPU) | `131K q8/q4` | `SAFE_HYBRID` | **40.5** t/s | **39.5** t/s *(Tuna)* | **`+2.6%`** | `--n-cpu-moe 33` (`35.7` pre-Tuna) |
+| **CyberSecQwen-4B** (`Q6_K`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **52.3** t/s | **50.9** t/s | **`+2.7%`** | Dense 4B |
+| **Qwen2.5-Coder-7B** (`Q4_K_M`) | `dense` | `32K q8/q4` | `ZERO_OFFLOAD` | **39.5** t/s | **40.8** t/s | **`-3.2%`** | `MaxCtx0=32,768` exact |
+| **LFM2.5-8B-A1B** (`Q4_K_M`) | `moe` (VRAM) | `87K q8/q4` | `ZERO_OFFLOAD` | **160.7** t/s | **154.8** t/s | **`+3.8%`** | 100% VRAM hybrid MoE |
+| **Granite-4.0-H-Micro** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q4` | `ZERO_OFFLOAD` | **82.5** t/s | **79.0** t/s | **`+4.5%`** | Hybrid Mamba2 |
+| **Qwen3.5-2B** (`Q4_K_M`) | `hybrid_linear` | `131K q8/q8` | `ZERO_OFFLOAD` | **131.1** t/s | **124.8** t/s | **`+5.0%`** | `MaxCtx0=262,144` exact |
+| **Spark-X2.6-4B** (`IQ4_XS`) | `swa` | `64K q8/q8` | `ZERO_OFFLOAD` | **73.9** t/s | **68.1** t/s | **`+8.5%`** | SWA 4B |
+| **Gemma-4-E4B-It** (`Q4_K_M`) | `swa` | `131K q8/q4` | `SAFE_HYBRID` | **56.3** t/s | **51.8** t/s | **`+8.6%`** | SWA + PLE unstreamed |
+| **Qwen3.5-9B** (`IQ4_XS`) | `hybrid_linear` | `40K q8/q4` | `SAFE_HYBRID` | **33.6** t/s | **37.1** t/s | **`-9.5%`** | Conservative (`540 MB` CPU-mapped embd) |
+| **Aegis-SecOps-3B** (`Q6_K`) | `looped` (`2×`) | `32K q8/q4` | `SAFE_HYBRID` | **28.3** t/s | **31.5** t/s | **`-10.1%`** | Looped (`num_loops=2`) detected from GGUF |
+| **gpt-oss-20b** (`MXFP4`) | `moe` (CPU+GPU) | `131K q8/q4` | `SAFE_HYBRID` | **29.3** t/s | **32.8** t/s | **`-10.5%`** | Conservative MoE sync overhead |
+| **Granite-4.0-H-Tiny** (`Q4_K_M`) | `moe` (VRAM) | `131K q8/q4` | `ZERO_OFFLOAD` | **167.7** t/s | **132.6** t/s | `+26.5%` | Auto-flagged `<1.5 GB/tok` dispatch bound |
+| **Ling-3.0-tiny** (`Q4_K_M`) | `moe` (MLA+VRAM) | `32K q8/q8` | `ZERO_OFFLOAD` | **228.1** t/s | **166.4** t/s | `+37.1%` | Auto-flagged `<1.5 GB/tok` dispatch bound |
 
 > **Why this matters:** On the exact same 6 GB laptop GPU, a **35B hybrid MoE** runs at ~40 t/s while a **7B dense** runs at ~40 t/s and a **3B looped** model runs at ~31 t/s. Parameter count alone lies; active byte traffic and KV architecture tell the truth.
+>
+> **Honest Edge Cases & TUI Performance:**
+> - **Ultra-tiny active MoEs (`<1.5 GB/tok`):** automatically warned (`20–40%` dispatch ceiling).
+> - **Conservative safety margins:** `Qwen3-Coder-30B-A3B` at `102K` is flagged `SWAP_OOM` (`-0.50 GiB` over conservative `10.94 GiB` RAM cap), advising `≤89K` `SAFE_HYBRID`.
+> - **`Vulkan0` iGPU models (`fim-coder-1.5b`, `embed`, `rerank`):** evaluate against an iGPU/Vulkan rig profile rather than a CUDA-only rig.
+> - **TUI responsiveness (29 local models):** `1×` mount refresh (`eval=9.0 ms`, `render=16.8 ms`); cached filter/sort/page/debug refreshes run in **`eval=0.0 ms`, `render=2.0–4.1 ms`**.
 
 ---
 
