@@ -11,7 +11,7 @@ A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM 
 
 ## Real-Hardware Validation (`RTX 4050 6 GB` + `16 GB DDR5-4800`)
 
-![Maxime predicted vs. real llama.cpp decode speed on RTX 4050 6 GB](assets/maxime_receipts.png)
+![Maxime predicted vs. real silicon decode throughput on RTX 4050 6 GB + 16 GB DDR5](assets/maxime_predicted_vs_real.jpg)
 
 Validated against live **`llama.cpp 1.2.0`** telemetry on a Lenovo IdeaPad 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s ×0.90`, `2×8 GiB` DDR5-4800 @ `51.5 GB/s ×0.95`, `reserved_gib=0.25`) — **zero hardcoded model lookup tables**:
 
