@@ -7,9 +7,13 @@ A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM 
 - **Optional mouse + keyboard TUI:** Install `textual` for a guided interface with **`+ Model`**, **`Rig` setup**, live **HF search**, and a **`Debug` console**.
 - **Portable:** Linux, macOS, and Windows. Single GPU, multi-GPU (`-sm layer`), Apple Silicon unified memory, and hybrid GPU + CPU RAM rigs.
 
+![Maxime engineering blueprint — 200 KB GGUF header inspection to GPU/RAM roofline](assets/maxime_hero.jpg)
+
 ---
 
 ## Real-Hardware Validation (`RTX 4050 6 GB` + `16 GB DDR5-4800`)
+
+![Maxime predicted vs. real llama.cpp decode speed on RTX 4050 6 GB](assets/maxime_receipts.png)
 
 Validated against live **`llama.cpp 1.2.0`** telemetry on a Lenovo IdeaPad 15ARH7 (`rtx4050_15arh7.json`: RTX 4050 Laptop 6 GB @ `192 GB/s ×0.90`, `2×8 GiB` DDR5-4800 @ `51.5 GB/s ×0.95`, `reserved_gib=0.25`) — **zero hardcoded model lookup tables**:
 
@@ -160,6 +164,8 @@ The solver math is **100% vendor-agnostic** — bandwidth physics (`bytes / (GB/
 ---
 
 ## How Roofline & Architecture Math Works
+
+![Why parameter count lies on 6 GB VRAM — 4 architectures & roofline equations](assets/maxime_xray.png)
 
 Maxime separates base-10 **`GB` (`10⁹`)** for bandwidth & traffic from binary **`GiB` (`2³⁰`)** for VRAM/RAM capacities:
 
