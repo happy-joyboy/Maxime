@@ -7,8 +7,6 @@ A minimal, **zero-dependency** Python 3.10+ estimator for **whether a local LLM 
 - **Optional mouse + keyboard TUI:** Install `textual` for a guided interface with **`+ Model`**, **`Rig` setup**, live **HF search**, and a **`Debug` console**.
 - **Portable:** Linux, macOS, and Windows. Single GPU, multi-GPU (`-sm layer`), Apple Silicon unified memory, and hybrid GPU + CPU RAM rigs.
 
-![Maxime engineering blueprint — 200 KB GGUF header inspection to GPU/RAM roofline](assets/maxime_hero.jpg)
-
 ---
 
 ## Real-Hardware Validation (`RTX 4050 6 GB` + `16 GB DDR5-4800`)
